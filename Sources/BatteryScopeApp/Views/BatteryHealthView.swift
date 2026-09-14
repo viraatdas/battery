@@ -15,13 +15,13 @@ struct BatteryHealthView: View {
                         value: Fmt.integer(health.cycleCount),
                         caption: cycleCaption(health.cycleCount)
                     )
-                    Divider().frame(height: 28)
+                    Divider().frame(height: 28).padding(.trailing, 12)
                     stat(
                         "Capacity",
                         value: Fmt.percent(health.maxCapacityPct),
                         caption: capacityCaption(health.maxCapacityPct)
                     )
-                    Divider().frame(height: 28)
+                    Divider().frame(height: 28).padding(.trailing, 12)
                     stat(
                         "Full charge",
                         value: health.fullChargeRuntimeHours.map(Fmt.hoursMinutes) ?? "—",

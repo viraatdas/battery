@@ -91,10 +91,12 @@ public final class SQLiteStore: @unchecked Sendable {
     /// which is what tells "processes the list left out" apart from "CPU no
     /// per-process tool can attribute at all". Half a busy machine is the
     /// latter, and without this the two are indistinguishable.
-    public static let schemaVersion: Int32 = 8
+    public static let schemaVersion: Int32 = 9
 
     private let db: OpaquePointer
     private let lock = NSLock()
+    /// The file this store was opened on.
+    public let path: String
     /// Whether `battery_samples` currently has the v2 `raw_current_mah`/
     /// `raw_max_mah` columns. Detected at open time (not assumed from
     /// `schemaVersion`) so a `.readOnly` open of an old v1 file — which never
@@ -117,6 +119,8 @@ public final class SQLiteStore: @unchecked Sendable {
     private var hasWorkingDirectoryColumn = false
     /// Whether the v8 `tick_totals` table exists on disk.
     private var hasTickTotalsTable = false
+    /// Whether the v9 `gpu_samples` and `maintenance` tables exist on disk.
+    private var hasGPUTable = false
     /// Whether `pressure_samples` has the v5 uptime/disk/interval columns.
     private var hasPressureDetailColumns = false
     /// Whether `pressure_samples` has the v6 `sampler_start_uptime` column.
@@ -126,6 +130,7 @@ public final class SQLiteStore: @unchecked Sendable {
     private static let transientDestructor = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     public init(path: String, mode: Mode) throws {
+        self.path = path
         let flags: Int32
         switch mode {
         case .readWrite:
@@ -192,6 +197,8 @@ public final class SQLiteStore: @unchecked Sendable {
             hasTrackedTable = !trackedColumns.isEmpty
             hasWorkingDirectoryColumn = trackedColumns.contains("working_directory")
             hasTickTotalsTable = try !columnNames(of: "tick_totals").isEmpty
+            hasGPUTable = try !columnNames(of: "gpu_samples").isEmpty
+                && !columnNames(of: "maintenance").isEmpty
             let pressureColumns = try columnNames(of: "pressure_samples")
             hasPressureDetailColumns = pressureColumns
                 .isSuperset(of: ["uptime_seconds", "disk_read_bytes", "disk_write_bytes", "interval_seconds"])
@@ -370,6 +377,33 @@ public final class SQLiteStore: @unchecked Sendable {
                     CREATE TABLE IF NOT EXISTS tick_totals (
                         timestamp_ms  INTEGER PRIMARY KEY,
                         process_cores REAL NOT NULL
+                    )
+                    """)
+            }
+            if version < 9 {
+                // GPU time per process, credited to the app that launched it.
+                // Energy impact folds GPU in with CPU, and the unprivileged
+                // tables have no GPU at all, so a GPU-bound app (a local model,
+                // a video, a WebGL tab) drew 90 W while ranking near the bottom.
+                try exec("""
+                    CREATE TABLE IF NOT EXISTS gpu_samples (
+                        timestamp_ms  INTEGER NOT NULL,
+                        pid           INTEGER NOT NULL,
+                        name          TEXT    NOT NULL,
+                        app_pid       INTEGER NOT NULL,
+                        app_process   TEXT    NOT NULL,
+                        app_name      TEXT    NOT NULL,
+                        app_path      TEXT,
+                        gpu_ms_per_s  REAL    NOT NULL
+                    )
+                    """)
+                try exec("CREATE INDEX IF NOT EXISTS idx_gpu_samples_ts ON gpu_samples(timestamp_ms)")
+                // Progress markers for background maintenance that has to
+                // resume where it left off, such as thinning old tracked rows.
+                try exec("""
+                    CREATE TABLE IF NOT EXISTS maintenance (
+                        key    TEXT PRIMARY KEY,
+                        value  INTEGER NOT NULL
                     )
                     """)
             }
@@ -593,6 +627,221 @@ public final class SQLiteStore: @unchecked Sendable {
         }
     }
 
+    // MARK: - GPU
+
+    /// Inserts one tick's GPU rows in one transaction. A no-op before v9.
+    public func insert(gpuSamples samples: [GPUSample]) throws {
+        guard hasGPUTable, !samples.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+
+        let sql = """
+            INSERT INTO gpu_samples
+                (timestamp_ms, pid, name, app_pid, app_process, app_name, app_path, gpu_ms_per_s)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """
+        let statement = try prepare(sql)
+        defer { sqlite3_finalize(statement) }
+        try exec("BEGIN IMMEDIATE")
+        do {
+            for sample in samples {
+                sqlite3_reset(statement)
+                sqlite3_clear_bindings(statement)
+                sqlite3_bind_int64(statement, 1, sample.timestampMs)
+                sqlite3_bind_int64(statement, 2, Int64(sample.pid))
+                sqlite3_bind_text(statement, 3, sample.name, -1, Self.transientDestructor)
+                sqlite3_bind_int64(statement, 4, Int64(sample.appPid))
+                sqlite3_bind_text(statement, 5, sample.appProcess, -1, Self.transientDestructor)
+                sqlite3_bind_text(statement, 6, sample.appName, -1, Self.transientDestructor)
+                if let path = sample.appPath {
+                    sqlite3_bind_text(statement, 7, path, -1, Self.transientDestructor)
+                } else {
+                    sqlite3_bind_null(statement, 7)
+                }
+                sqlite3_bind_double(statement, 8, sample.gpuMsPerS.isFinite ? sample.gpuMsPerS : 0)
+                guard sqlite3_step(statement) == SQLITE_DONE else {
+                    throw SQLiteStoreError.stepFailed(sql: sql, message: errorMessage())
+                }
+            }
+            try exec("COMMIT")
+        } catch {
+            try? exec("ROLLBACK")
+            throw error
+        }
+    }
+
+    /// GPU use per app over `[from, to]`, heaviest first, averaged over every
+    /// tick in the span — including ticks where the app used none.
+    public func gpuUsage(from: Date, to: Date, limit: Int = 8) throws -> [GPUUsage] {
+        guard hasGPUTable, hasTickTotalsTable else { return [] }
+        lock.lock()
+        defer { lock.unlock() }
+
+        let fromMs = Self.millis(from)
+        let toMs = Self.millis(to)
+        let ticksSQL = "SELECT count(*) FROM tick_totals WHERE timestamp_ms >= ? AND timestamp_ms <= ?"
+        let ticksStatement = try prepare(ticksSQL)
+        defer { sqlite3_finalize(ticksStatement) }
+        sqlite3_bind_int64(ticksStatement, 1, fromMs)
+        sqlite3_bind_int64(ticksStatement, 2, toMs)
+        guard sqlite3_step(ticksStatement) == SQLITE_ROW else { return [] }
+        let ticks = sqlite3_column_int64(ticksStatement, 0)
+        guard ticks > 0 else { return [] }
+
+        // The newest row per app supplies the pid to act on; the sum over the
+        // span supplies the average.
+        let sql = """
+            SELECT g.app_name, sum(g.gpu_ms_per_s), max(g.gpu_ms_per_s),
+                   latest.app_pid, latest.app_process, latest.app_path
+            FROM gpu_samples g
+            JOIN gpu_samples latest ON latest.rowid = (
+                SELECT rowid FROM gpu_samples l
+                WHERE l.app_name = g.app_name AND l.timestamp_ms >= ?1 AND l.timestamp_ms <= ?2
+                ORDER BY l.timestamp_ms DESC LIMIT 1
+            )
+            WHERE g.timestamp_ms >= ?1 AND g.timestamp_ms <= ?2
+            GROUP BY g.app_name
+            ORDER BY sum(g.gpu_ms_per_s) DESC
+            LIMIT ?3
+            """
+        let statement = try prepare(sql)
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, fromMs)
+        sqlite3_bind_int64(statement, 2, toMs)
+        sqlite3_bind_int64(statement, 3, Int64(max(1, limit)))
+
+        var results: [GPUUsage] = []
+        while true {
+            let rc = sqlite3_step(statement)
+            if rc == SQLITE_DONE { break }
+            guard rc == SQLITE_ROW else {
+                throw SQLiteStoreError.stepFailed(sql: sql, message: errorMessage())
+            }
+            results.append(GPUUsage(
+                appName: sqlite3_column_text(statement, 0).map { String(cString: $0) } ?? "",
+                meanGPUMsPerS: sqlite3_column_double(statement, 1) / Double(ticks),
+                peakGPUMsPerS: sqlite3_column_double(statement, 2),
+                appPid: Int32(truncatingIfNeeded: sqlite3_column_int64(statement, 3)),
+                appProcess: sqlite3_column_text(statement, 4).map { String(cString: $0) } ?? "",
+                appPath: sqlite3_column_text(statement, 5).map { String(cString: $0) }
+            ))
+        }
+        return results
+    }
+
+    // MARK: - Thinning
+
+    /// Thins tracked rows older than `before` to one tick per `bucketSeconds`,
+    /// working through at most `maxChunkSeconds` of history per call and
+    /// resuming where the last call stopped. Returns `true` while there is
+    /// more history left to thin.
+    ///
+    /// Tracked rows are a hundred-odd per 30-second tick, which reached ten
+    /// million rows and a gigabyte in a month. Full resolution only matters
+    /// for the last day — the ranking is about the last ten minutes, and stall
+    /// attribution about the recent ones. Older history keeps one tick per
+    /// five-minute slice, which is the resolution the activity chart opens.
+    @discardableResult
+    public func thinTrackedSamples(
+        before: Date,
+        bucketSeconds: Int64 = 300,
+        maxChunkSeconds: Int64 = 86_400
+    ) throws -> Bool {
+        guard hasTrackedTable, hasGPUTable else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+
+        let bucketMs = bucketSeconds * 1000
+        let cutoff = Self.millis(before) / bucketMs * bucketMs
+        let markerKey = "tracked_thinned_through_ms"
+
+        var start: Int64
+        if let marker = try maintenanceValue(markerKey) {
+            start = marker
+        } else {
+            let oldest = try scalarInt("SELECT min(timestamp_ms) FROM tracked_samples")
+            guard let oldest else { return false }
+            start = oldest / bucketMs * bucketMs
+        }
+        guard start < cutoff else { return false }
+        let end = min(cutoff, start + maxChunkSeconds * 1000)
+
+        let sql = """
+            DELETE FROM tracked_samples
+            WHERE timestamp_ms >= ?1 AND timestamp_ms < ?2
+              AND timestamp_ms NOT IN (
+                  SELECT min(timestamp_ms) FROM tracked_samples
+                  WHERE timestamp_ms >= ?1 AND timestamp_ms < ?2
+                  GROUP BY timestamp_ms / ?3
+              )
+            """
+        try exec("BEGIN IMMEDIATE")
+        do {
+            let statement = try prepare(sql)
+            defer { sqlite3_finalize(statement) }
+            sqlite3_bind_int64(statement, 1, start)
+            sqlite3_bind_int64(statement, 2, end)
+            sqlite3_bind_int64(statement, 3, bucketMs)
+            guard sqlite3_step(statement) == SQLITE_DONE else {
+                throw SQLiteStoreError.stepFailed(sql: sql, message: errorMessage())
+            }
+            try setMaintenanceValue(markerKey, end)
+            try exec("COMMIT")
+        } catch {
+            try? exec("ROLLBACK")
+            throw error
+        }
+        return end < cutoff
+    }
+
+    /// Rebuilds the file when at least `minimumFreeBytes` and more than half of
+    /// it is empty pages, returning whether it did.
+    ///
+    /// SQLite reuses freed pages but never returns them, so the first thinning
+    /// of a gigabyte database left a gigabyte file with little in it. The bar
+    /// is high because a rebuild holds the write lock for its duration.
+    @discardableResult
+    public func compactIfWorthwhile(minimumFreeBytes: Int64 = 256 * 1024 * 1024) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let pageSize = try scalarInt("PRAGMA page_size") ?? 0
+        let pages = try scalarInt("PRAGMA page_count") ?? 0
+        let free = try scalarInt("PRAGMA freelist_count") ?? 0
+        guard free * pageSize >= minimumFreeBytes, free * 2 > pages else { return false }
+        try exec("VACUUM")
+        // In WAL mode the rebuilt pages sit in the log until a checkpoint. A
+        // reader can hold that up, in which case a later checkpoint gets it.
+        try exec("PRAGMA wal_checkpoint(TRUNCATE)")
+        return true
+    }
+
+    private func scalarInt(_ sql: String) throws -> Int64? {
+        let statement = try prepare(sql)
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW,
+              sqlite3_column_type(statement, 0) != SQLITE_NULL else { return nil }
+        return sqlite3_column_int64(statement, 0)
+    }
+
+    private func maintenanceValue(_ key: String) throws -> Int64? {
+        let statement = try prepare("SELECT value FROM maintenance WHERE key = ?")
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_text(statement, 1, key, -1, Self.transientDestructor)
+        guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+        return sqlite3_column_int64(statement, 0)
+    }
+
+    private func setMaintenanceValue(_ key: String, _ value: Int64) throws {
+        let sql = "INSERT OR REPLACE INTO maintenance (key, value) VALUES (?, ?)"
+        let statement = try prepare(sql)
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_text(statement, 1, key, -1, Self.transientDestructor)
+        sqlite3_bind_int64(statement, 2, value)
+        guard sqlite3_step(statement) == SQLITE_DONE else {
+            throw SQLiteStoreError.stepFailed(sql: sql, message: errorMessage())
+        }
+    }
+
     /// Mean summed process CPU over `[from, to]`, or `nil` when unrecorded.
     public func meanProcessCores(from: Date, to: Date) throws -> Double? {
         guard hasTickTotalsTable else { return nil }
@@ -612,22 +861,51 @@ public final class SQLiteStore: @unchecked Sendable {
     /// Tracked-process samples in `[from, to]`, ascending. Empty against a
     /// database with no `tracked_samples` table.
     public func trackedSamples(from: Date, to: Date) throws -> [ProcessSample] {
+        try trackedSamples(from: from, to: to, maxTicks: nil)
+    }
+
+    /// Tracked samples in `[from, to]`, thinned to at most `maxTicks` evenly
+    /// spaced ticks, each kept whole.
+    ///
+    /// The table carries a hundred-odd rows per tick, so a week is millions of
+    /// rows. Decoding all of them to draw a session timeline cost the app
+    /// seconds of CPU per refresh; a few hundred ticks draw the same picture.
+    /// The thinning happens in SQL, over the timestamp index, so the skipped
+    /// rows are never read.
+    public func trackedSamples(from: Date, to: Date, maxTicks: Int?) throws -> [ProcessSample] {
         guard hasTrackedTable else { return [] }
         lock.lock()
         defer { lock.unlock() }
+
+        let fromMs = Self.millis(from)
+        let toMs = Self.millis(to)
+        var stride: Int64?
+        if let maxTicks, maxTicks > 0 {
+            stride = max(1, (toMs - fromMs) / Int64(maxTicks))
+        }
+        let filter = stride == nil
+            ? "timestamp_ms >= ?1 AND timestamp_ms <= ?2"
+            : """
+              timestamp_ms IN (
+                  SELECT min(timestamp_ms) FROM tracked_samples
+                  WHERE timestamp_ms >= ?1 AND timestamp_ms <= ?2
+                  GROUP BY timestamp_ms / ?3
+              )
+              """
 
         let directoryColumn = hasWorkingDirectoryColumn ? ", working_directory" : ""
         let sql = """
             SELECT timestamp_ms, pid, ppid, name, category, resident_bytes, cpu_ms_per_s,
                    disk_read_bps, disk_write_bps\(directoryColumn)
             FROM tracked_samples
-            WHERE timestamp_ms >= ? AND timestamp_ms <= ?
+            WHERE \(filter)
             ORDER BY timestamp_ms ASC, pid ASC
             """
         let statement = try prepare(sql)
         defer { sqlite3_finalize(statement) }
-        sqlite3_bind_int64(statement, 1, Self.millis(from))
-        sqlite3_bind_int64(statement, 2, Self.millis(to))
+        sqlite3_bind_int64(statement, 1, fromMs)
+        sqlite3_bind_int64(statement, 2, toMs)
+        if let stride { sqlite3_bind_int64(statement, 3, stride) }
 
         var results: [ProcessSample] = []
         while true {
@@ -739,6 +1017,7 @@ public final class SQLiteStore: @unchecked Sendable {
         if hasPressureTable { tables.append("pressure_samples") }
         if hasTrackedTable { tables.append("tracked_samples") }
         if hasTickTotalsTable { tables.append("tick_totals") }
+        if hasGPUTable { tables.append("gpu_samples") }
         for table in tables {
             let sql = "DELETE FROM \(table) WHERE timestamp_ms < ?"
             let statement = try prepare(sql)
@@ -836,6 +1115,32 @@ public final class SQLiteStore: @unchecked Sendable {
         case SQLITE_DONE: return false
         default: throw SQLiteStoreError.stepFailed(sql: sql, message: errorMessage())
         }
+    }
+
+    /// Whether a root sampler wrote this database. Only root writes the system
+    /// path, and only root can read every process or run powermetrics.
+    public var isSystemDatabase: Bool { path == DBLocation.systemPath }
+
+    /// How many ticks since `date` should have recorded per-process energy:
+    /// every one except those plugged in at a full charge, where the sampler
+    /// skips powermetrics on purpose.
+    public func energyEligibleTicks(since date: Date) throws -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return Int(try scalarInt("""
+            SELECT count(*) FROM battery_samples
+            WHERE timestamp_ms > \(Self.millis(date))
+              AND NOT (external_power = 1 AND is_charging = 0 AND percent >= 99.5)
+            """) ?? 0)
+    }
+
+    /// When a process sample was last written, or `nil` if none ever was. A
+    /// single step down the timestamp index, whatever the table's size.
+    public func newestProcessSampleDate() throws -> Date? {
+        lock.lock()
+        defer { lock.unlock() }
+        return try scalarInt("SELECT max(timestamp_ms) FROM process_samples")
+            .map { Date(timeIntervalSince1970: Double($0) / 1000) }
     }
 
     /// Process samples with `from.timestampMs <= t <= to.timestampMs`, ascending by time then pid.

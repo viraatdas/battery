@@ -56,14 +56,22 @@ final class StallTests: XCTestCase {
         XCTAssertTrue(verdict.causes.isEmpty)
     }
 
-    func testMacOSMemoryPressureIsTakenAtFaceValue() {
+    func testOnlyCriticalMemoryPressureIsAStallOnItsOwn() {
         let warning = StallAnalyzer.verdict(
             for: pressure(tick: 1, memory: .moderate),
             previous: nil,
             thresholds: StallThresholds()
         )
-        XCTAssertEqual(warning.severity, .serious)
-        XCTAssertEqual(warning.causes, [.memoryPressure])
+        XCTAssertFalse(warning.isStalled, "macOS warns for hours on a Mac that is responding fine")
+        XCTAssertEqual(warning.causes, [.memoryPressure], "still named when something else trips")
+
+        let withLoad = StallAnalyzer.verdict(
+            for: pressure(tick: 1, memory: .moderate, load: 20),
+            previous: nil,
+            thresholds: StallThresholds()
+        )
+        XCTAssertTrue(withLoad.isStalled)
+        XCTAssertEqual(Set(withLoad.causes), [.memoryPressure, .cpuSaturation])
 
         let critical = StallAnalyzer.verdict(
             for: pressure(tick: 1, memory: .critical),
@@ -92,6 +100,60 @@ final class StallTests: XCTestCase {
         )
         XCTAssertTrue(verdict.causes.contains(.swapThrash))
         XCTAssertEqual(verdict.swapGrowthBytes, gigabyte)
+    }
+
+    func testATrickleOfSwapIsNotThrash() {
+        // 6 MB in five seconds is 72 MB a minute, past the rate, and nothing.
+        let verdict = StallAnalyzer.verdict(
+            for: pressure(tick: 1, swapGB: 1 + 6.0 / 1024, intervalSeconds: 5),
+            previous: pressure(tick: 0, swapGB: 1, intervalSeconds: 5),
+            thresholds: StallThresholds()
+        )
+        XCTAssertFalse(verdict.isStalled)
+    }
+
+    func testPageInsOnlyCountWhenMemoryIsTight() {
+        func verdict(_ memory: PressureLevel) -> StallAnalyzer.Verdict {
+            StallAnalyzer.verdict(
+                for: pressure(tick: 1, memory: memory, pageIns: 300_000),
+                previous: pressure(tick: 0),
+                thresholds: StallThresholds()
+            )
+        }
+        XCTAssertFalse(verdict(.nominal).isStalled, "launching a big app reads files; that is not thrash")
+        XCTAssertTrue(verdict(.moderate).causes.contains(.swapThrash))
+    }
+
+    func testAnEpisodeDoesNotRunThroughSleep() {
+        // Saturated for a minute, asleep for two hours, saturated for a minute.
+        let before = (0..<3).map { pressure(tick: $0, load: 40) }
+        let after = (0..<3).map {
+            pressure(tick: 240 + $0, load: 40, uptimeOffset: 10_100 + Double($0) * 30)
+        }
+        let episodes = StallAnalyzer.episodes(pressure: before + after)
+        XCTAssertEqual(episodes.map(\.duration), [60, 60])
+    }
+
+    func testAShortNapAlsoEndsAnEpisode() {
+        let before = (0..<3).map { pressure(tick: $0, load: 40) }
+        // Two minutes on the wall, ten seconds on the monotonic clock.
+        let after = (0..<3).map {
+            pressure(tick: 6 + $0, load: 40, uptimeOffset: 10_070 + Double($0) * 30)
+        }
+        XCTAssertEqual(StallAnalyzer.episodes(pressure: before + after).count, 2)
+    }
+
+    func testASmallSessionIsNotAPlausibleCulprit() {
+        func contributor(memory: Double?, cpu: Double?) -> StallContributor {
+            StallContributor(
+                id: "x", label: "x", peakAgentCount: 1, peakProcessCount: 1, peakResidentBytes: nil,
+                peakCPUCores: 0, memoryShareOfMachine: memory, cpuShareOfMachine: cpu
+            )
+        }
+        XCTAssertFalse(contributor(memory: 0.01, cpu: 0.02).isPlausibleCulprit())
+        XCTAssertFalse(contributor(memory: nil, cpu: nil).isPlausibleCulprit())
+        XCTAssertTrue(contributor(memory: 0.4, cpu: nil).isPlausibleCulprit())
+        XCTAssertTrue(contributor(memory: 0.01, cpu: 0.6).isPlausibleCulprit())
     }
 
     func testSwapShrinkingIsRecoveryNotAStall() {
@@ -401,6 +463,18 @@ final class StallTests: XCTestCase {
         XCTAssertEqual(episode?.heavyProcesses.first?.memoryShareOfMachine ?? 0, 0.375, accuracy: 0.01)
         XCTAssertEqual(episode?.heavyProcesses.first?.isAgentMember, false)
         XCTAssertEqual(episode?.culpritLabel, "mds_stores")
+    }
+
+    func testACPUStallNamesTheBusiestProcessNotTheLargest() {
+        let samples = (0..<6).map { pressure(tick: $0, load: 40) }
+        let tracked = (Int64(0)..<6).flatMap { tick -> [ProcessSample] in
+            var browser = heavyTick(tick, name: "Dia", residentGB: 0.6, cores: 0.1)
+            browser.pid = 901
+            return [browser, heavyTick(tick, name: "restic", residentGB: 0.2, cores: 7)]
+        }
+        let heavy = StallAnalyzer.episodes(pressure: samples, tracked: tracked).first?.heavyProcesses
+        XCTAssertEqual(heavy?.map(\.name), ["restic", "Dia"])
+        XCTAssertEqual(heavy?.map(\.isNotable), [true, false], "an idle browser is not an explanation")
     }
 
     func testAgentSessionStillOutranksALoneProcessAsTheCulprit() {

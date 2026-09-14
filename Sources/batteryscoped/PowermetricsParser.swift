@@ -48,9 +48,15 @@ public enum PowermetricsParser {
         guard !data.isEmpty else { throw ParseError.notAPropertyList }
 
         let object: Any
-        do {
-            object = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
-        } catch {
+        if let parsed = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) {
+            object = parsed
+        } else if let repaired = repaired(data),
+                  let parsed = try? PropertyListSerialization.propertyList(from: repaired, options: [], format: nil) {
+            // One bad byte anywhere — invalid UTF-8 in a single process's
+            // name, or a second document after the separator — fails the whole
+            // document, and with it every process's row for that tick.
+            object = parsed
+        } else {
             throw ParseError.notAPropertyList
         }
         guard let root = object as? [String: Any] else { throw ParseError.unexpectedRoot }
@@ -102,6 +108,24 @@ public enum PowermetricsParser {
     }
 
     // MARK: - Helpers
+
+    /// The first plist document, stripped of what XML 1.0 forbids: control
+    /// characters other than tab, newline and return, and invalid UTF-8.
+    /// powermetrics separates samples with a NUL, so only the text before the
+    /// first one is kept. `nil` when there is nothing plist-shaped to repair.
+    static func repaired(_ data: Data) -> Data? {
+        let first = data.split(separator: 0, omittingEmptySubsequences: true).first ?? data[...]
+        let text = String(decoding: first, as: UTF8.self)
+        guard text.contains("<plist") else { return nil }
+        let cleaned = String(String.UnicodeScalarView(text.unicodeScalars.filter { scalar in
+            switch scalar.value {
+            case 0x9, 0xA, 0xD: return true
+            case 0x0..<0x20, 0xFFFE, 0xFFFF: return false
+            default: return scalar != "\u{FFFD}"
+            }
+        }))
+        return Data(cleaned.utf8)
+    }
 
     private static func finite(_ value: Double?) -> Double {
         guard let value, value.isFinite else { return 0 }

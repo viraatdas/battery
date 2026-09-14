@@ -31,7 +31,7 @@ struct OnboardingView: View {
                 .textCase(.uppercase)
                 .kerning(0.4)
 
-            Text("Run this in Terminal from the project directory. It installs a LaunchDaemon that samples battery and per-process energy once a minute.")
+            Text("Run this in Terminal from the project directory. It installs a LaunchDaemon that samples battery and per-process energy every 30 seconds.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

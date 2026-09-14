@@ -7,4 +7,5 @@ import Foundation
 /// both are the same instruction, just reached from different states.
 enum SamplerInstall {
     static let command = "sudo ./Scripts/install-daemon.sh"
+    static let restartCommand = "sudo launchctl kickstart -k system/com.batteryscope.daemon"
 }

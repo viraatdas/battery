@@ -40,7 +40,8 @@ enum InsightFormat {
     }
 
     static func duration(seconds: Double) -> String {
-        hoursMinutes(seconds / 3600)
+        if seconds.isFinite, seconds > 0, seconds < 60 { return "\(max(1, Int(seconds.rounded())))s" }
+        return hoursMinutes(seconds / 3600)
     }
 
     /// Time of day like `2 PM` or `2:30 PM`, in the caller's time zone.
@@ -53,6 +54,21 @@ enum InsightFormat {
         let minute = calendar.component(.minute, from: date)
         formatter.dateFormat = minute == 0 ? "h a" : "h:mm a"
         return formatter.string(from: date)
+    }
+
+    /// A time within `window`: `8:01 AM`, or `8:01 AM on Tuesday` when it was
+    /// not the day the window ends on and the bare time would mislead.
+    static func moment(_ date: Date, in window: TimeWindow, timeZone: TimeZone) -> String {
+        let time = timeOfDay(date, timeZone: timeZone)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        guard !calendar.isDate(date, inSameDayAs: window.end) else { return time }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = timeZone
+        // A weekday only names one day within the past week.
+        formatter.dateFormat = window.end.timeIntervalSince(date) < 6 * 86_400 ? "EEEE" : "MMM d"
+        return "\(time) on \(formatter.string(from: date))"
     }
 
     /// `1,024` — grouped with commas, no locale surprises.

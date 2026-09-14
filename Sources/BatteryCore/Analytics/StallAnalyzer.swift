@@ -6,7 +6,8 @@ import Foundation
 /// together — and episodes carry them in descending order of how far past its
 /// threshold each one went.
 public enum StallCause: String, Codable, Sendable, CaseIterable, Hashable {
-    /// macOS itself reported memory pressure above normal.
+    /// macOS itself reported critical memory pressure, or a warning alongside
+    /// something else that was over its threshold.
     case memoryPressure
     /// Pages were being pushed to and pulled from disk. This is the one that
     /// makes a Mac stop responding to the keyboard.
@@ -46,9 +47,15 @@ public struct StallThresholds: Sendable, Hashable, Codable {
     public var loadPerCoreSerious: Double = 1.5
     /// Load per core that counts as critical — the machine is not keeping up.
     public var loadPerCoreCritical: Double = 3.0
-    /// Bytes of swap growth between two consecutive samples that counts as thrash.
+    /// Rate of swap growth, in bytes per minute, that counts as thrash.
     public var swapGrowthBytesPerMinute: Int64 = 64 * 1024 * 1024
-    /// Page-ins per second that counts as thrash even without swap growth.
+    /// Swap growth between two samples below which the rate is ignored. At the
+    /// five-second cadence the rate alone is reached by five megabytes, which
+    /// is macOS tidying up rather than a machine in trouble.
+    public var minimumSwapGrowthBytes: Int64 = 32 * 1024 * 1024
+    /// Page-ins per second that counts as thrash, when memory is also tight.
+    /// Page-ins include every mapped file read, so launching a large app on an
+    /// idle Mac clears this with no swapping involved.
     public var pageInsPerSecond: Double = 2_000
     /// Share of physical memory in use that counts as a squeeze on its own,
     /// for the case where macOS has not yet raised its own pressure flag.
@@ -103,6 +110,14 @@ public struct StallContributor: Sendable, Hashable, Identifiable {
     public var memoryShareOfMachine: Double?
     /// `peakCPUCores` as a share of logical cores, 0...1 (can exceed 1 briefly).
     public var cpuShareOfMachine: Double?
+
+    /// Whether this session held enough of the machine to be named as the
+    /// likely cause, rather than merely having been open at the time.
+    public func isPlausibleCulprit(
+        share: Double = InsightThresholds().attributionShare
+    ) -> Bool {
+        max(memoryShareOfMachine ?? 0, cpuShareOfMachine ?? 0) >= share
+    }
 
     public init(
         id: String,
@@ -225,6 +240,11 @@ public struct HeavyProcess: Sendable, Hashable, Identifiable {
     /// can avoid listing it twice alongside the session that already covers it.
     public var isAgentMember: Bool
 
+    /// Whether it held enough of anything to be worth naming at all.
+    public var isNotable: Bool { holdsNotableMemory || peakCPUCores >= 0.5 || movesNotableDisk }
+    public var holdsNotableMemory: Bool { (memoryShareOfMachine ?? 0) >= 0.05 }
+    public var movesNotableDisk: Bool { (peakDiskBytesPerS ?? 0) >= 20 * 1024 * 1024 }
+
     public init(
         pid: Int32,
         name: String,
@@ -304,12 +324,15 @@ public enum StallAnalyzer {
             if !causes.contains(cause) { causes.append(cause) }
         }
 
-        // macOS's own verdict is the most trustworthy memory signal, so it is
-        // taken at face value rather than re-derived from page counts.
+        // macOS's own verdict is the most trustworthy memory signal, so its
+        // `critical` is taken at face value. Its warning is not a stall: a Mac
+        // with plenty open sits there for hours while perfectly responsive, and
+        // counting it reported two days of "stalls" in one ordinary week. It
+        // is kept as a cause, so it is named when something else trips.
         if sample.memoryLevel >= .critical {
             raise(to: .critical, cause: .memoryPressure)
         } else if sample.memoryLevel >= .moderate {
-            raise(to: .serious, cause: .memoryPressure)
+            raise(to: .moderate, cause: .memoryPressure)
         }
 
         let memoryUsedFraction = sample.memoryUsedFraction
@@ -385,12 +408,15 @@ public enum StallAnalyzer {
                 let growth = sample.swapUsedBytes - previous.swapUsedBytes
                 swapGrowthBytes = max(0, growth)
                 let growthPerMinute = Double(swapGrowthBytes) * (60 / seconds)
-                if growthPerMinute >= Double(thresholds.swapGrowthBytesPerMinute) {
+                let isGrowing = swapGrowthBytes >= thresholds.minimumSwapGrowthBytes
+                    && growthPerMinute >= Double(thresholds.swapGrowthBytesPerMinute)
+                if isGrowing {
                     raise(to: .serious, cause: .swapThrash)
                 }
                 let pageIns = Double(max(0, sample.pageIns - previous.pageIns)) / seconds
                 pageInsPerSecond = pageIns
-                if pageIns >= thresholds.pageInsPerSecond {
+                let isMemoryTight = isGrowing || causes.contains(.memoryPressure)
+                if isMemoryTight, pageIns >= thresholds.pageInsPerSecond {
                     raise(to: .serious, cause: .swapThrash)
                 }
             }
@@ -454,7 +480,15 @@ public enum StallAnalyzer {
             }
         }
 
-        for entry in judged {
+        for (index, entry) in judged.enumerated() {
+            // Nothing is known about a stretch nobody sampled, so an episode
+            // cannot run through one. Without this, pressure either side of a
+            // two-hour sleep read as a two-hour stall. Starvation is the
+            // exception: there the hole itself is the evidence.
+            if index > 0, entry.verdict.starvedSeconds == 0,
+               isBroken(from: judged[index - 1].sample, to: entry.sample, thresholds: thresholds) {
+                closeRun()
+            }
             if entry.verdict.isStalled {
                 run.append(entry)
                 calmSinceStall = 0
@@ -470,6 +504,20 @@ public enum StallAnalyzer {
         closeRun()
 
         return episodes
+    }
+
+    /// Whether the Mac slept, or the sampler was not running, between two
+    /// consecutive samples.
+    static func isBroken(
+        from previous: PressureSample,
+        to sample: PressureSample,
+        thresholds: StallThresholds
+    ) -> Bool {
+        let wallSeconds = Double(sample.timestampMs - previous.timestampMs) / 1000
+        if wallSeconds > thresholds.maxContinuousGapSeconds { return true }
+        guard wallSeconds > thresholds.minimumStarvationGapSeconds,
+              sample.uptimeSeconds > 0, previous.uptimeSeconds > 0 else { return false }
+        return sample.uptimeSeconds - previous.uptimeSeconds < wallSeconds * thresholds.awakeUptimeRatio
     }
 
     /// Turns a run of samples into one episode, or `nil` when it is too short
@@ -542,7 +590,8 @@ public enum StallAnalyzer {
                 start: start,
                 end: end,
                 tracked: tracked,
-                totalMemoryBytes: totalMemory
+                totalMemoryBytes: totalMemory,
+                cause: causes.first
             )
         )
     }
@@ -553,11 +602,16 @@ public enum StallAnalyzer {
     /// Peaks per process, across whatever samples fall in the window. Unlike
     /// `contributors`, this makes no attempt to group anything: the point is to
     /// name `mds_stores` or `backupd` when that is the honest answer.
+    ///
+    /// Ranked by whichever resource `cause` ran out of. Memory is the default,
+    /// but a stall from a saturated CPU was not caused by a browser idling on
+    /// 3% of memory.
     static func heavyProcesses(
         start: Date,
         end: Date,
         tracked: [ProcessSample],
         totalMemoryBytes: Int64,
+        cause: StallCause? = nil,
         limit: Int = 5
     ) -> [HeavyProcess] {
         let startMs = Int64(start.timeIntervalSince1970 * 1000) - attributionMarginMs
@@ -622,6 +676,16 @@ public enum StallAnalyzer {
                 return updated
             }
             .sorted { lhs, rhs in
+                switch cause {
+                case .cpuSaturation, .thermalThrottle:
+                    if lhs.peakCPUCores != rhs.peakCPUCores { return lhs.peakCPUCores > rhs.peakCPUCores }
+                case .diskSaturation:
+                    let lhsDisk = lhs.peakDiskBytesPerS ?? 0
+                    let rhsDisk = rhs.peakDiskBytesPerS ?? 0
+                    if lhsDisk != rhsDisk { return lhsDisk > rhsDisk }
+                default:
+                    break
+                }
                 // Memory first: it is the best predictor of a hang. CPU, then
                 // disk, break the tie.
                 let lhsMemory = lhs.peakResidentBytes ?? -1

@@ -10,6 +10,7 @@ final class StatusSummaryTests: XCTestCase {
         let sample = Fixtures.batterySample(isCharging: true)
         let status = StatusSummary(snapshot: Fixtures.snapshot(latest: sample))
         XCTAssertEqual(status.remainingText, "Charging")
+        XCTAssertFalse(status.showsRemaining, "the header already says Charging")
     }
 
     func testRemainingTextOnExternalPower() {
@@ -31,6 +32,7 @@ final class StatusSummaryTests: XCTestCase {
         let health = Fixtures.health(estimatedHoursRemaining: 4 + 10.0 / 60, window: window)
         let status = StatusSummary(snapshot: Fixtures.snapshot(latest: sample, health: health))
         XCTAssertEqual(status.remainingText, "4h 10m left")
+        XCTAssertTrue(status.showsRemaining)
     }
 
     func testRemainingTextTreatsNonPositiveEstimateAsUnmeasured() {

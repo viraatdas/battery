@@ -1,7 +1,7 @@
 import BatteryCore
 import SwiftUI
 
-/// What was running during the five minutes you clicked.
+/// What was running during the slice you clicked.
 ///
 /// The honesty problem this has to solve: without the root daemon there is no
 /// per-process *energy* measurement, only CPU and memory for the heaviest few
@@ -11,6 +11,7 @@ import SwiftUI
 struct SliceBreakdownView: View {
     var breakdown: ActivityBreakdown?
     var isLoading: Bool
+    var isSamplerPrivileged = false
     var onDismiss: () -> Void
 
     // A `Button` cannot be drawn into an offscreen `ImageRenderer` context and
@@ -44,7 +45,7 @@ struct SliceBreakdownView: View {
 
     private var title: String {
         guard let breakdown else { return "Slice detail" }
-        let start = Fmt.clock(breakdown.slice.start)
+        let start = Fmt.moment(breakdown.slice.start)
         let end = Fmt.clock(breakdown.slice.end)
         return "\(start) – \(end)"
     }
@@ -54,8 +55,9 @@ struct SliceBreakdownView: View {
         if breakdown.isComplete {
             return "Ranked by energy impact across every process, from powermetrics."
         }
-        return "Ranked by CPU. These are the machine's heaviest processes, not every process — "
-            + "per-process energy needs the root sampler (sudo ./Scripts/install-daemon.sh)."
+        let text = "Ranked by CPU. These are the machine's heaviest processes, not every process"
+        if isSamplerPrivileged { return text + ". No energy was measured in this slice." }
+        return text + " — per-process energy needs the root sampler (sudo ./Scripts/install-daemon.sh)."
     }
 
     /// The slice's own numbers, so the detail stands on its own without the

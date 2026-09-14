@@ -193,7 +193,9 @@ public struct Analytics: Sendable {
     /// which covers a database recorded by a v3 daemon, where ancestry rode
     /// along on the process rows instead.
     func agentTimeline(window: TimeWindow) throws -> [AgentSessions.Tick] {
-        let tracked = try store.trackedSamples(from: window.start, to: window.end)
+        let tracked = try store.trackedSamples(
+            from: window.start, to: window.end, maxTicks: Self.timelineTicks
+        )
         if !tracked.isEmpty {
             return AgentSessions.timeline(samples: tracked)
         }
@@ -209,14 +211,75 @@ public struct Analytics: Sendable {
     /// different question from "where did my battery go" — a stall can happen
     /// on AC power with the battery untouched.
     public func stalls(window: TimeWindow) throws -> [StallEpisode] {
-        let pressure = try store.pressureSamples(from: window.start, to: window.end)
-        guard !pressure.isEmpty else { return [] }
-        return StallAnalyzer.episodes(
-            pressure: pressure,
-            tracked: try store.trackedSamples(from: window.start, to: window.end),
-            thresholds: options.stallThresholds
-        )
+        try stallEpisodes(pressure: try store.pressureSamples(from: window.start, to: window.end))
     }
+
+    /// Ticks of tracked rows a session timeline is built from, however long
+    /// the window. A day at full resolution is ~2,900 ticks and a week
+    /// ~20,000; past a few hundred the timeline looks the same.
+    static let timelineTicks = 360
+
+    /// Stalls, attributed from full-resolution rows read only where needed.
+    ///
+    /// Episodes are found from pressure alone; tracked rows only say who was
+    /// resident. So the episodes are located first, then the tracked rows are
+    /// read for just those stretches and the episodes rebuilt with them —
+    /// identical output, without decoding every row in the window.
+    func stallEpisodes(pressure: [PressureSample]) throws -> [StallEpisode] {
+        guard !pressure.isEmpty else { return [] }
+        let located = StallAnalyzer.episodes(pressure: pressure, thresholds: options.stallThresholds)
+        guard !located.isEmpty else { return [] }
+
+        // Each stretch is rebuilt on its own, with only its own rows. Handing
+        // every stretch's rows to one call made each episode scan all of
+        // them — quadratic in a window with dozens of stalls, and 89% of a
+        // report's time. The margin covers the calm samples that close a run,
+        // so edges are judged exactly as they would be in the full window.
+        //
+        // Only the stalls anyone reads get culprits: the panel lists the most
+        // recent few and the insights name the worst. A week on a busy machine
+        // held 332 stalls, and attributing all of them was eleven seconds of
+        // CPU for a list that shows three. The rest keep their place in the
+        // count and timeline, just without names.
+        let margin: TimeInterval = 120
+        let byStart = located.sorted { $0.start < $1.start }
+        let worst = located.sorted {
+            ($0.severity, $0.end.timeIntervalSince($0.start)) > ($1.severity, $1.end.timeIntervalSince($1.start))
+        }
+        let chosen = Array(byStart.suffix(Self.attributedRecentStalls))
+            + worst.prefix(Self.attributedWorstStalls)
+        var spans: [(start: Date, end: Date)] = []
+        for episode in Set(chosen.map(\.start)).sorted().compactMap({ start in byStart.first { $0.start == start } }) {
+            let start = episode.start.addingTimeInterval(-margin)
+            let end = episode.end.addingTimeInterval(margin)
+            if let last = spans.last, start <= last.end {
+                spans[spans.count - 1].end = max(last.end, end)
+            } else {
+                spans.append((start, end))
+            }
+        }
+
+        let sorted = pressure.sorted { $0.timestampMs < $1.timestampMs }
+        var attributed: [StallEpisode] = []
+        for span in spans {
+            let fromMs = Int64(span.start.timeIntervalSince1970 * 1000)
+            let toMs = Int64(span.end.timeIntervalSince1970 * 1000)
+            let slice = sorted.filter { $0.timestampMs >= fromMs && $0.timestampMs <= toMs }
+            attributed += StallAnalyzer.episodes(
+                pressure: slice,
+                tracked: try store.trackedSamples(from: span.start, to: span.end),
+                thresholds: options.stallThresholds
+            )
+        }
+        let attributedStarts = Set(attributed.map(\.start))
+        return (attributed + located.filter { !attributedStarts.contains($0.start) })
+            .sorted { $0.start < $1.start }
+    }
+
+    /// How many stalls get culprits named: the most recent, for the panel, and
+    /// the worst, for the insights.
+    static let attributedRecentStalls = 5
+    static let attributedWorstStalls = 15
 
     /// Memory and core count of the machine the samples came from, taken from
     /// the most recent pressure sample in `window`. `nil` when none exists.
@@ -297,7 +360,9 @@ public struct Analytics: Sendable {
         // Only when it is empty (a database from a sampler that predates it)
         // is the grouping derived from the big process table instead, and only
         // then is the extra pass over that table paid for.
-        let tracked = try store.trackedSamples(from: window.start, to: window.end)
+        let tracked = try store.trackedSamples(
+            from: window.start, to: window.end, maxTicks: Self.timelineTicks
+        )
 
         let totals: [ProcessTotals]
         let agentTimeline: [AgentSessions.Tick]
@@ -319,11 +384,7 @@ public struct Analytics: Sendable {
         let health = try batteryHealth(now: window.end)
 
         let pressure = try store.pressureSamples(from: window.start, to: window.end)
-        let stalls = pressure.isEmpty ? [] : StallAnalyzer.episodes(
-            pressure: pressure,
-            tracked: tracked,
-            thresholds: options.stallThresholds
-        )
+        let stalls = try stallEpisodes(pressure: pressure)
         let agentSessions = AgentSessions.sessions(timeline: agentTimeline)
 
         let insights = InsightEngine.insights(InsightContext(
@@ -358,16 +419,27 @@ public struct Analytics: Sendable {
                 window: window,
                 pressure: pressure,
                 battery: try store.batterySamples(from: window.start, to: window.end),
-                stalls: stalls
+                stalls: stalls,
+                sliceSeconds: ActivityTimeline.sliceSeconds(for: window)
             ),
             // Ranked over the most recent few minutes rather than the whole
             // window: "what is eating my battery" is a question about now, and
             // a day-long average buries a process that started ten minutes ago.
             energyRanking: {
-                let recent = recentSamples(tracked: tracked, processSamples: nil, window: window)
+                // Read at full resolution: the thinned rows above would rank
+                // one tick in ten.
+                let lastTen = (try? store.trackedSamples(
+                    from: window.end.addingTimeInterval(-600), to: window.end
+                )) ?? []
+                let recent = lastTen.isEmpty
+                    ? recentSamples(tracked: tracked, processSamples: nil, window: window)
+                    : lastTen
                 let since = recent.map(\.timestampMs).min() ?? 0
+                let energy = lastTen.isEmpty ? [] : (try? store.processSamples(
+                    from: window.end.addingTimeInterval(-600), to: window.end
+                )) ?? []
                 return EnergyRanking.rank(
-                    samples: recent,
+                    samples: EnergyRanking.rankable(tracked: recent, energy: energy),
                     // Measured over the same span the rows cover, so the shares
                     // are against the machine rather than against each other.
                     machineCores: EnergyRanking.machineCores(
@@ -376,9 +448,12 @@ public struct Analytics: Sendable {
                     processCores: try? store.meanProcessCores(
                         from: Date(timeIntervalSince1970: Double(since) / 1000),
                         to: window.end
-                    )
+                    ),
+                    isPrivileged: store.isSystemDatabase
                 )
-            }()
+            }(),
+            // The same "right now" span as the ranking above.
+            gpu: (try? store.gpuUsage(from: window.end.addingTimeInterval(-600), to: window.end)) ?? []
         )
     }
 }
@@ -408,6 +483,9 @@ public struct AnalyticsReport: Sendable {
     /// The headline list: what is eating the most power, terminal work named by
     /// tab rather than lumped under the terminal.
     public var energyRanking: EnergyRanking.Result
+    /// GPU use per app over the last ten minutes, heaviest first. Empty until
+    /// a v9 sampler has written GPU rows.
+    public var gpu: [GPUUsage] = []
 
     public init(
         window: TimeWindow,
@@ -422,8 +500,10 @@ public struct AnalyticsReport: Sendable {
         machine: MachineProfile? = nil,
         diskBytesPerSecond: Double? = nil,
         activity: [ActivitySlice] = [],
-        energyRanking: EnergyRanking.Result = .init(basis: .cpu, rows: [])
+        energyRanking: EnergyRanking.Result = .init(basis: .cpu, rows: []),
+        gpu: [GPUUsage] = []
     ) {
+        self.gpu = gpu
         self.window = window
         self.series = series
         self.processes = processes

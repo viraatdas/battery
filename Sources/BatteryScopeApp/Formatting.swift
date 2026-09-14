@@ -19,6 +19,17 @@ enum Fmt {
         abs(value) >= 10 ? String(format: "%.0f%%", value) : String(format: "%.1f%%", value)
     }
 
+    /// `−2.4%`, `−12%` — charge lost, with a real minus sign so it cannot be
+    /// misread as the level. One decimal below 10: a thirty-minute drop is
+    /// usually a few points, and the raw mAh counter really is that precise.
+    static func drop(_ value: Double) -> String {
+        let magnitude = value.isFinite ? max(0, value) : 0
+        if magnitude < 0.05 { return "0%" }
+        return "−" + ((magnitude * 10).rounded() >= 100
+            ? String(format: "%.0f%%", magnitude)
+            : String(format: "%.1f%%", magnitude))
+    }
+
     /// `6.2W`, compact enough for the menu bar.
     static func wattsCompact(_ value: Double) -> String {
         String(format: "%.1fW", abs(value))
@@ -64,6 +75,13 @@ enum Fmt {
         return "\(wholeHours)h \(minutes)m"
     }
 
+    /// `45s`, `3m`, `1h 5m`. Stalls are often under a minute, and `0m` is not
+    /// a length of time.
+    static func duration(_ seconds: TimeInterval) -> String {
+        guard seconds.isFinite else { return "—" }
+        return seconds < 90 ? "\(Int(max(0, seconds).rounded()))s" : hoursMinutes(seconds / 3600)
+    }
+
     /// How stale a reading is: `just now`, `20s ago`, `4m ago`, `2h ago`.
     static func age(_ seconds: TimeInterval) -> String {
         guard seconds.isFinite else { return "—" }
@@ -86,6 +104,26 @@ enum Fmt {
         formatter.dateFormat = DateFormatter.dateFormat(
             fromTemplate: template, options: 0, locale: .autoupdatingCurrent
         ) ?? (minute == 0 ? "HH" : "HH:mm")
+        return formatter.string(from: date)
+    }
+
+    /// Clock time, with the day when it was not today: `8:01 AM`, `Tue 8:01 AM`,
+    /// `Dec 3, 8:01 AM`. A bare time in a week's list names seven moments.
+    static func moment(_ date: Date, now: Date = Date()) -> String {
+        guard !Calendar.current.isDate(date, inSameDayAs: now) else { return clock(date) }
+        guard abs(now.timeIntervalSince(date)) < 6 * 86_400 else {
+            return "\(formatted(date, "MMMd")), \(clock(date))"
+        }
+        return "\(formatted(date, "EEE")) \(clock(date))"
+    }
+
+    /// `Tue`, for a chart spanning days.
+    static func weekday(_ date: Date) -> String { formatted(date, "EEE") }
+
+    private static func formatted(_ date: Date, _ template: String) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = .autoupdatingCurrent
+        formatter.setLocalizedDateFormatFromTemplate(template)
         return formatter.string(from: date)
     }
 

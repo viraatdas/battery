@@ -51,10 +51,14 @@ public enum EnergyRanking {
     ///   same span. Sits between the listed rows and the machine total, and
     ///   splits the difference into two very different things: processes this
     ///   list left out, and CPU that belongs to no process at all.
+    ///
+    /// - Parameter isPrivileged: whether a root sampler measured this, which
+    ///   changes what the unattributed remainder is made of.
     public static func rank(
         samples: [ProcessSample],
         machineCores: Double? = nil,
         processCores: Double? = nil,
+        isPrivileged: Bool = false,
         limit: Int = 8
     ) -> EnergyRanking.Result {
         guard !samples.isEmpty else { return Result(basis: .cpu, rows: []) }
@@ -137,7 +141,11 @@ public enum EnergyRanking {
                         kind: .application,
                         category: launched.category,
                         cost: cost,
-                        residentBytes: sample.residentBytes
+                        residentBytes: sample.residentBytes,
+                        pid: launched.pid,
+                        processName: launched.name,
+                        bundlePath: launched.bundlePathHint,
+                        lastSeenMs: sample.timestampMs
                     )
                 )
             }
@@ -208,8 +216,13 @@ public enum EnergyRanking {
         if basis == .cpu, let machineCores, machineCores > 0, let processCores {
             let others = max(0, min(processCores, total) - listed)
             appendRemainder("other-processes", "Other processes", "not listed individually", others)
+            // A root sampler reads every process, so there nothing is hidden:
+            // what is left is the kernel and whatever lived too briefly to be
+            // seen by two samples.
             appendRemainder(
-                "system", "System & root processes", "needs root to break down",
+                "system",
+                isPrivileged ? "Kernel & short-lived processes" : "System & root processes",
+                isPrivileged ? "not tied to one app" : "needs root to break down",
                 max(0, machineCores - max(processCores, listed))
             )
         } else {
@@ -220,8 +233,38 @@ public enum EnergyRanking {
             basis: basis,
             rows: Array(ranked),
             machineCores: machineCores,
-            processCores: processCores
+            processCores: processCores,
+            isPrivileged: isPrivileged
         )
+    }
+
+    /// The samples to rank: measured energy when there is any, else CPU.
+    ///
+    /// Tracked rows carry no energy — only powermetrics measures that, and it
+    /// writes to a table of its own — so ranking them alone could only ever
+    /// rank by CPU. The powermetrics rows cover every process but not a tab's
+    /// folder, which is borrowed from the tracked row for the same process.
+    ///
+    /// Energy is used only when it covers most of the span. A few minutes of
+    /// it after an outage would otherwise speak for all ten.
+    static func rankable(tracked: [ProcessSample], energy: [ProcessSample]) -> [ProcessSample] {
+        let energyTicks = Set(energy.map(\.timestampMs))
+        let trackedTicks = Set(tracked.map(\.timestampMs))
+        guard !energyTicks.isEmpty, energyTicks.count * 2 >= trackedTicks.count,
+              energy.contains(where: { $0.energyImpact > 0 }) else { return tracked }
+
+        struct Key: Hashable { var timestampMs: Int64; var pid: Int32 }
+        var directories: [Key: String] = [:]
+        for sample in tracked {
+            guard let directory = sample.workingDirectory else { continue }
+            directories[Key(timestampMs: sample.timestampMs, pid: sample.pid)] = directory
+        }
+        return energy.map { sample in
+            var sample = sample
+            sample.workingDirectory = sample.workingDirectory
+                ?? directories[Key(timestampMs: sample.timestampMs, pid: sample.pid)]
+            return sample
+        }
     }
 
     /// Mean cores busy across `pressure`, machine-wide.
@@ -288,6 +331,14 @@ public enum EnergyRanking {
             // A tab's command changes as you run things in it; the latest is
             // the one worth showing.
             if row.detail != nil { existing.detail = row.detail }
+            // Ticks arrive in no particular order. The newest pid is the one
+            // that might still be running, and the only one worth acting on.
+            if let seen = row.lastSeenMs, seen >= (existing.lastSeenMs ?? .min) {
+                existing.pid = row.pid
+                existing.processName = row.processName
+                existing.bundlePath = row.bundlePath ?? existing.bundlePath
+                existing.lastSeenMs = seen
+            }
             accumulated[key] = existing
         } else {
             accumulated[key] = row
@@ -328,6 +379,13 @@ public enum EnergyRanking {
         public var residentBytes: Int64?
         /// Share of everything measured, 0...100.
         public var sharePct: Double?
+        /// For an application row: the launched process as last sampled, so
+        /// the interface can offer to quit it. Only a hint — the pid may have
+        /// exited or been reused since, and must be re-checked before use.
+        public var pid: Int32?
+        public var processName: String?
+        public var bundlePath: String?
+        public var lastSeenMs: Int64?
 
         public init(
             id: String,
@@ -337,7 +395,11 @@ public enum EnergyRanking {
             category: ProcessCategory,
             cost: Double,
             residentBytes: Int64?,
-            sharePct: Double? = nil
+            sharePct: Double? = nil,
+            pid: Int32? = nil,
+            processName: String? = nil,
+            bundlePath: String? = nil,
+            lastSeenMs: Int64? = nil
         ) {
             self.id = id
             self.label = label
@@ -347,6 +409,10 @@ public enum EnergyRanking {
             self.cost = cost
             self.residentBytes = residentBytes
             self.sharePct = sharePct
+            self.pid = pid
+            self.processName = processName
+            self.bundlePath = bundlePath
+            self.lastSeenMs = lastSeenMs
         }
     }
 
@@ -358,13 +424,17 @@ public enum EnergyRanking {
         public var machineCores: Double?
         /// Summed CPU of every process over the same span, when measured.
         public var processCores: Double?
+        /// Whether a root sampler measured this.
+        public var isPrivileged: Bool
 
         public init(
             basis: Basis,
             rows: [Row],
             machineCores: Double? = nil,
-            processCores: Double? = nil
+            processCores: Double? = nil,
+            isPrivileged: Bool = false
         ) {
+            self.isPrivileged = isPrivileged
             self.basis = basis
             self.rows = rows
             self.machineCores = machineCores

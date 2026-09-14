@@ -57,10 +57,49 @@ struct Snapshot: Sendable {
     /// run" apart from "nothing used power in this window" — the first is a
     /// setup step, the second is just a quiet window.
     var hasEverRecordedProcessSamples: Bool
+    /// When per-app energy stopped being recorded, if it has. The rest of the
+    /// panel keeps working through that — it falls back to CPU — so without
+    /// saying so, an outage here ran for weeks unnoticed.
+    var energyStoppedAt: Date? = nil
+    /// The last half hour's drop and slope, for the menu bar and the trend
+    /// panel. `nil` with no battery reading in the last two hours.
+    var trend: DrainTrend? = nil
+
+    /// Whether a root sampler wrote this data.
+    var isSamplerPrivileged: Bool { databasePath == DBLocation.systemPath }
 
     /// Seconds between the newest sample and when this snapshot was taken.
     var sampleAge: TimeInterval? {
         latest.map { generatedAt.timeIntervalSince(Date(timeIntervalSince1970: Double($0.timestampMs) / 1000)) }
+    }
+}
+
+/// "Your usual rate" is a week of battery rows run through the drain analyzer.
+/// It moves over days, not seconds, so it is recomputed every ten minutes
+/// rather than on every fifteen-second refresh.
+final class UsualDrainCache: @unchecked Sendable {
+    static let shared = UsualDrainCache()
+    static let maxAge: TimeInterval = 600
+
+    private let lock = NSLock()
+    private var cached: (path: String, computedAt: Date, value: Double?)?
+
+    func value(path: String, analytics: Analytics, now: Date) throws -> Double? {
+        lock.lock()
+        let hit = cached
+        lock.unlock()
+        if let hit, hit.path == path, abs(now.timeIntervalSince(hit.computedAt)) < Self.maxAge {
+            return hit.value
+        }
+
+        let lookback: TimeInterval = 7 * 86_400
+        let samples = try analytics.store.batterySamples(from: now.addingTimeInterval(-lookback), to: now)
+        let value = DrainTrend.usualPctPerHour(samples: samples, now: now, lookback: lookback, options: analytics.options)
+
+        lock.lock()
+        cached = (path, now, value)
+        lock.unlock()
+        return value
     }
 }
 
@@ -85,6 +124,24 @@ final class AppModel: ObservableObject {
 
     @Published private(set) var outcome: LoadOutcome = .onboarding(.noDatabase)
     @Published private(set) var isRefreshing = false
+
+    /// What the menu bar label needs, and nothing more.
+    struct Glance: Sendable {
+        var latest: BatterySample?
+        var trend: DrainTrend?
+    }
+
+    /// Kept fresh on every tick whether or not the panel is open. Two hours of
+    /// battery rows: milliseconds, where the full report is seconds of CPU.
+    @Published private(set) var glance = Glance()
+
+    /// The full report is only worth building while someone is looking at it.
+    /// Rebuilding it every fifteen seconds with the panel closed made this app
+    /// one of the larger energy users on the machine it was measuring.
+    @Published var isPanelOpen = false {
+        didSet { if isPanelOpen, !oldValue { refresh() } }
+    }
+    private var glanceInFlight = false
     @Published var choice: WindowChoice = .last6Hours {
         didSet { if oldValue != choice { refresh() } }
     }
@@ -108,10 +165,45 @@ final class AppModel: ObservableObject {
 
     init(startTimer: Bool = true) {
         guard startTimer else { return }
-        refresh()
+        refreshGlance()
         timer = Timer.scheduledTimer(withTimeInterval: Self.refreshInterval, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refresh() }
+            Task { @MainActor in self?.tick() }
         }
+        timer?.tolerance = 3
+    }
+
+    private func tick() {
+        if isPanelOpen { refresh() } else { refreshGlance() }
+    }
+
+    func refreshGlance() {
+        guard !glanceInFlight else { return }
+        glanceInFlight = true
+        let now = Date()
+        Task.detached(priority: .utility) {
+            let glance = AppModel.loadGlance(now: now)
+            await MainActor.run {
+                self.glance = glance
+                self.glanceInFlight = false
+            }
+        }
+    }
+
+    nonisolated static func loadGlance(now: Date) -> Glance {
+        guard let path = DBLocation.existingPath(),
+              let analytics = try? Analytics(readOnlyPath: path)
+        else { return Glance() }
+        let options = DrainTrend.Options()
+        let recent = (try? analytics.store.batterySamples(
+            from: now.addingTimeInterval(-options.chartSeconds), to: now
+        )) ?? []
+        let latest = recent.last
+            ?? (try? analytics.store.latestBatterySample(asOf: now, lookback: 7 * 86_400)) ?? nil
+        let usual = (try? UsualDrainCache.shared.value(path: path, analytics: analytics, now: now)) ?? nil
+        return Glance(
+            latest: latest,
+            trend: DrainTrend.make(samples: recent, now: now, usualPctPerHour: usual, options: options)
+        )
     }
 
     deinit { timer?.invalidate() }
@@ -139,6 +231,9 @@ final class AppModel: ObservableObject {
             let result = AppModel.load(choice: choice, now: now)
             await MainActor.run {
                 self.outcome = result
+                if case .ready(let snapshot) = result {
+                    self.glance = Glance(latest: snapshot.latest, trend: snapshot.trend)
+                }
                 self.inFlight = false
                 self.isRefreshing = false
                 // A window change can drop the open slice out of range; leaving
@@ -225,16 +320,40 @@ final class AppModel: ObservableObject {
                 ? hasAnyProcessSamplesEver(analytics: analytics)
                 : true
 
+            let options = DrainTrend.Options()
+            let recent = try analytics.store.batterySamples(
+                from: now.addingTimeInterval(-options.chartSeconds), to: now
+            )
+            let trend = DrainTrend.make(
+                samples: recent,
+                now: now,
+                usualPctPerHour: try UsualDrainCache.shared.value(path: path, analytics: analytics, now: now),
+                options: options
+            )
+
             return .ready(Snapshot(
                 report: report,
                 latest: latest,
                 databasePath: path,
                 generatedAt: now,
-                hasEverRecordedProcessSamples: everRecordedProcessSamples
+                hasEverRecordedProcessSamples: everRecordedProcessSamples,
+                energyStoppedAt: try energyStoppedAt(store: analytics.store),
+                trend: trend
             ))
         } catch {
             return .failure(summarize(error))
         }
+    }
+
+    /// Ten minutes of ticks. Fewer than this without energy is a hiccup.
+    nonisolated static let energyOutageTicks = 20
+
+    /// When per-app energy stopped, or `nil` while it is flowing, was never
+    /// set up, or has had no reason to run (plugged in at a full charge).
+    nonisolated static func energyStoppedAt(store: SQLiteStore) throws -> Date? {
+        guard let newest = try store.newestProcessSampleDate(),
+              try store.energyEligibleTicks(since: newest) >= energyOutageTicks else { return nil }
+        return newest
     }
 
     /// SQLite errors arrive with the whole failing statement attached. The panel

@@ -53,15 +53,45 @@ public enum PowermetricsRunner {
         }
         guard getuid() == 0 else { return .failure(.notPermitted) }
 
+        return run(
+            executable: executablePath,
+            arguments: [
+                "--samplers", "tasks",
+                "--show-process-energy",
+                "--format", "plist",
+                "-i", String(max(100, sampleMs)),
+                "-n", "1",
+            ],
+            timeout: timeout
+        )
+    }
+
+    /// Runs `executable` once, bounded by `timeout`, and returns its stdout.
+    ///
+    /// Everything opened here is closed here. The daemon calls this 2,880
+    /// times a day for months; it once left both pipe read ends open per call,
+    /// ran out of file descriptors after about 1,270 readings, and from then
+    /// on every launch failed.
+    static func run(
+        executable: String,
+        arguments: [String],
+        timeout: TimeInterval
+    ) -> Result<Data, RunFailure> {
+        // Foundation autoreleases parts of `Process` and `Pipe`, and a daemon
+        // thread that never returns never drains its pool.
+        autoreleasepool {
+            runOnce(executable: executable, arguments: arguments, timeout: timeout)
+        }
+    }
+
+    private static func runOnce(
+        executable: String,
+        arguments: [String],
+        timeout: TimeInterval
+    ) -> Result<Data, RunFailure> {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: executablePath)
-        process.arguments = [
-            "--samplers", "tasks",
-            "--show-process-energy",
-            "--format", "plist",
-            "-i", String(max(100, sampleMs)),
-            "-n", "1",
-        ]
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
 
         let output = Pipe()
         let errors = Pipe()
@@ -72,18 +102,27 @@ public enum PowermetricsRunner {
         do {
             try process.run()
         } catch {
+            for pipe in [output, errors] {
+                try? pipe.fileHandleForReading.close()
+                try? pipe.fileHandleForWriting.close()
+            }
             return .failure(.launchFailed(error.localizedDescription))
         }
 
         // Drain both pipes off-thread: a full 64 KB pipe buffer would otherwise
-        // block powermetrics forever and deadlock the watchdog with it.
+        // block powermetrics forever and deadlock the watchdog with it. Each
+        // reader closes its own handle, so a handle is never closed under a
+        // read still in progress.
         let collector = OutputCollector()
         let group = DispatchGroup()
         for (handle, isStdout) in [(output.fileHandleForReading, true), (errors.fileHandleForReading, false)] {
             group.enter()
             DispatchQueue.global(qos: .utility).async {
-                let data = handle.readDataToEndOfFile()
-                collector.append(data, isStdout: isStdout)
+                autoreleasepool {
+                    let data = (try? handle.readToEnd()) ?? Data()
+                    try? handle.close()
+                    collector.append(data, isStdout: isStdout)
+                }
                 group.leave()
             }
         }
@@ -94,7 +133,12 @@ public enum PowermetricsRunner {
         }
         if process.isRunning {
             process.terminate()
-            _ = group.wait(timeout: .now() + 2)
+            // Something wedged enough to need the watchdog may ignore SIGTERM
+            // too, and would then hold its pipes, and our readers, forever.
+            if group.wait(timeout: .now() + 2) == .timedOut, process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+                _ = group.wait(timeout: .now() + 2)
+            }
             return .failure(.timedOut(seconds: timeout))
         }
         process.waitUntilExit()

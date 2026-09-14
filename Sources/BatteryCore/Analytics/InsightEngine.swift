@@ -121,12 +121,12 @@ public enum InsightEngine {
             title = "\(context.stalls.count) stalls, \(InsightFormat.duration(seconds: totalSeconds)) total"
         }
 
-        var detail = "The worst was at \(InsightFormat.timeOfDay(worst.start, timeZone: context.timeZone))"
+        var detail = "The worst was at \(InsightFormat.moment(worst.start, in: context.window, timeZone: context.timeZone))"
         if !causeText.isEmpty { detail += " — \(causeText)" }
         detail += "."
 
         if let culprit = worst.contributors.first,
-           qualifiesAsCulprit(culprit, thresholds: context.thresholds) {
+           culprit.isPlausibleCulprit(share: context.thresholds.attributionShare) {
             detail += " \(culprit.label) was running \(InsightFormat.agents(culprit.peakAgentCount))"
             if let memory = culprit.peakResidentBytes {
                 detail += ", holding \(InsightFormat.bytes(memory))"
@@ -135,21 +135,19 @@ public enum InsightEngine {
                 }
             }
             detail += "."
-        } else if let heavy = worst.heavyProcesses.first(where: { !$0.isAgentMember }) {
+        } else if let heavy = worst.heavyProcesses.first(where: { !$0.isAgentMember && $0.isNotable }) {
             // No agent session big enough to blame, but something was heavy.
             // Naming it is the whole point: "memory pressure, cause unknown" is
             // not an answer anyone can act on.
-            detail += " The heaviest process was \(heavy.name)"
-            if let memory = heavy.peakResidentBytes {
-                detail += " at \(InsightFormat.bytes(memory))"
-                if let share = heavy.memoryShareOfMachine {
-                    detail += " (\(InsightFormat.percent(share * 100)) of memory)"
-                }
+            var parts: [String] = []
+            if heavy.holdsNotableMemory, let memory = heavy.peakResidentBytes, let share = heavy.memoryShareOfMachine {
+                parts.append("\(InsightFormat.bytes(memory)) (\(InsightFormat.percent(share * 100)) of memory)")
             }
-            if heavy.peakCPUCores >= 1 {
-                detail += ", \(InsightFormat.cores(heavy.peakCPUCores))"
+            if heavy.peakCPUCores >= 0.5 { parts.append(InsightFormat.cores(heavy.peakCPUCores)) }
+            if heavy.movesNotableDisk, let disk = heavy.peakDiskBytesPerS {
+                parts.append("\(InsightFormat.bytes(Int64(disk)))/s of disk")
             }
-            detail += "."
+            detail += " The heaviest process was \(heavy.name) at \(InsightFormat.list(parts))."
         } else if worst.contributors.isEmpty && worst.heavyProcesses.isEmpty {
             detail += " Nothing heavy was recorded alongside it."
         }
@@ -214,21 +212,6 @@ public enum InsightEngine {
             detail: detail,
             score: share * 100
         )
-    }
-
-    /// Whether a contributor held enough of the machine to be named as the
-    /// cause rather than merely listed as present.
-    static func qualifiesAsCulprit(
-        _ contributor: StallContributor,
-        thresholds: InsightThresholds
-    ) -> Bool {
-        if let memoryShare = contributor.memoryShareOfMachine, memoryShare >= thresholds.attributionShare {
-            return true
-        }
-        if let cpuShare = contributor.cpuShareOfMachine, cpuShare >= thresholds.attributionShare {
-            return true
-        }
-        return false
     }
 
     // MARK: - Rules
@@ -297,8 +280,8 @@ public enum InsightEngine {
             title: title,
             detail: "Only \(InsightFormat.duration(seconds: series.dischargingSeconds)) of "
                 + "\(InsightFormat.windowLabel(context.window)) ran on battery — \(verb) "
-                + "\(InsightFormat.duration(seconds: seconds)) — so the breakdown below is "
-                + "based on a small slice of time.",
+                + "\(InsightFormat.duration(seconds: seconds)) — so the energy "
+                + "figures cover a small slice of time.",
             score: 1 - share
         )
     }
@@ -420,7 +403,7 @@ public enum InsightEngine {
         guard firstRate > 0, secondRate > 0 else { return nil }
 
         let ratio = secondRate / firstRate
-        let time = InsightFormat.timeOfDay(midpoint, timeZone: context.timeZone)
+        let time = InsightFormat.moment(midpoint, in: context.window, timeZone: context.timeZone)
 
         if ratio >= context.thresholds.trendRatio {
             let phrase = ratio >= 2 ? "more than doubled" : "climbed"

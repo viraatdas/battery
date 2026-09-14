@@ -17,6 +17,12 @@ public enum ActivityTimeline {
     /// hundred bars.
     public static let defaultSliceSeconds: TimeInterval = 300
 
+    /// Slice length for a chart of `window`. Five minutes up to a day; beyond
+    /// two, that is two thousand bars a fraction of a point wide, so an hour.
+    public static func sliceSeconds(for window: TimeWindow) -> TimeInterval {
+        window.hours > 48 ? 3600 : defaultSliceSeconds
+    }
+
     /// Builds the timeline for `window`.
     ///
     /// - Parameters:

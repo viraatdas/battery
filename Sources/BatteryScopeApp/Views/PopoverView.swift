@@ -18,6 +18,8 @@ struct PopoverView: View {
             }
         }
         .frame(width: Metrics.popoverWidth)
+        .onAppear { model.isPanelOpen = true }
+        .onDisappear { model.isPanelOpen = false }
     }
 
     private func ready(_ snapshot: Snapshot) -> some View {
@@ -28,7 +30,8 @@ struct PopoverView: View {
                     choice: $model.choice,
                     selectedSlice: $model.selectedSlice,
                     breakdown: model.breakdown,
-                    isLoadingBreakdown: model.isLoadingBreakdown
+                    isLoadingBreakdown: model.isLoadingBreakdown,
+                    onAction: { model.refresh() }
                 )
             }
             .frame(maxHeight: Metrics.popoverMaxHeight)
@@ -85,10 +88,23 @@ struct PopoverContent: View {
     var selectedSlice: Binding<Date?> = .constant(nil)
     var breakdown: ActivityBreakdown?
     var isLoadingBreakdown = false
+    /// After quitting something from the list, re-read so it drops off.
+    var onAction: () -> Void = {}
 
     var body: some View {
         VStack(alignment: .leading, spacing: Metrics.sectionSpacing) {
             StatusHeaderView(status: StatusSummary(snapshot: snapshot))
+
+            if let stoppedAt = snapshot.energyStoppedAt {
+                EnergyOutageView(stoppedAt: stoppedAt, now: snapshot.generatedAt)
+            }
+
+            // What the menu bar number means, and whether it is a lot. Only on
+            // battery: plugged in, there is no drain to have a trend.
+            if let trend = snapshot.trend, trend.isOnBattery {
+                SectionDivider()
+                DrainTrendView(trend: trend)
+            }
 
             SectionDivider()
 
@@ -96,9 +112,15 @@ struct PopoverContent: View {
             // is using power, named by terminal tab rather than by terminal.
             EnergyListView(
                 ranking: snapshot.report.energyRanking,
-                windowTitle: choice.longTitle,
-                cpuCount: snapshot.report.machine?.cpuCount
+                cpuCount: snapshot.report.machine?.cpuCount,
+                onAction: onAction
             )
+
+            // Only when something is actually keeping the GPU busy.
+            if GPUListView.hasContent(snapshot.report.gpu) {
+                SectionDivider()
+                GPUListView(usage: snapshot.report.gpu, onAction: onAction)
+            }
 
             SectionDivider()
 
@@ -117,6 +139,7 @@ struct PopoverContent: View {
                 SliceBreakdownView(
                     breakdown: breakdown,
                     isLoading: isLoadingBreakdown,
+                    isSamplerPrivileged: snapshot.isSamplerPrivileged,
                     onDismiss: { selectedSlice.wrappedValue = nil }
                 )
             }
@@ -147,6 +170,29 @@ struct PopoverContent: View {
             BatteryHealthView(health: snapshot.report.health)
         }
         .padding(.bottom, Metrics.sectionSpacing)
+    }
+}
+
+/// Per-app energy used to be recorded and no longer is.
+struct EnergyOutageView: View {
+    var stoppedAt: Date
+    var now: Date
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(
+                "Per-app energy stopped \(Fmt.age(now.timeIntervalSince(stoppedAt)))",
+                systemImage: "exclamationmark.triangle.fill"
+            )
+            .font(.callout.weight(.medium))
+            .foregroundStyle(.orange)
+            Text("Apps are ranked by CPU until it is back. Restarting the sampler usually fixes it:")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            CommandBox(command: SamplerInstall.restartCommand)
+        }
+        .padding(.horizontal, Metrics.inset)
     }
 }
 

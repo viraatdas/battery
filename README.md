@@ -50,6 +50,11 @@ processes by memory, CPU, and disk, whoever they belong to. That is what lets a
 stall be pinned on Spotlight or Time Machine rather than reported with no
 culprit at all.
 
+A stall is critical memory pressure, saturated CPU or disk, thermal throttling,
+or real swap growth, held for at least fifteen seconds. macOS's lesser memory
+*warning* is not enough by itself: a busy Mac sits in it for hours while
+responding perfectly well.
+
 ### When the sampler itself can't run
 
 The strongest signal is the one that comes from *missing* data. This daemon
@@ -122,8 +127,8 @@ work: an Arc renderer is walked up to `Arc`, because the process just below
 `launchd` is what a person actually started. "Browser Helper (Renderer)" answers
 no question worth asking.
 
-Below that, the day in **five-minute slices**. Click any one and it opens: what
-was running during those five minutes. Slices where the machine stalled are red.
+Below that, the day in **five-minute slices** (hourly for the week). Click any one and it opens: what
+was running during it. Slices where the machine stalled are red.
 
 Diagnosis panels — pressure, stalls, insights — only appear when there is
 something wrong to report. A panel permanently saying "nothing is wrong" is
@@ -162,8 +167,11 @@ Build and open the menu bar app:
 open dist/BatteryScope.app
 ```
 
-The app is menu-bar-only (`LSUIElement`), so it shows no Dock icon. It appears in
-the menu bar showing your current draw; click it for the full breakdown.
+The app is menu-bar-only (`LSUIElement`), so it shows no Dock icon. On battery it
+shows how much charge the last 30 minutes cost (`−6.2%/30m`, or `−1.1%/8m` if you
+unplugged eight minutes ago); click it for the drain trend — the fitted slope in
+%/hr, whether that is heavy and how it compares with your usual week, and whether
+it is climbing — then the full breakdown.
 
 ### Without root
 

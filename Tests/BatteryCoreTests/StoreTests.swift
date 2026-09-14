@@ -319,7 +319,7 @@ final class StoreTests: XCTestCase {
         _ = try SQLiteStore(path: dbPath, mode: .readWrite)
         // Reopening applies migrations idempotently and must not throw.
         _ = try SQLiteStore(path: dbPath, mode: .readWrite)
-        XCTAssertEqual(SQLiteStore.schemaVersion, 8)
+        XCTAssertEqual(SQLiteStore.schemaVersion, 9)
     }
 
     func testDefaultDBPathConstant() {

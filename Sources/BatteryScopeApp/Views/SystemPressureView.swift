@@ -70,9 +70,11 @@ struct SystemPressureView: View {
                 gauge(
                     label: "Swap",
                     value: Fmt.bytes(pressure.swapUsedBytes),
-                    caption: "paging to disk",
+                    caption: "memory moved to disk",
                     fraction: min(Double(pressure.swapUsedBytes) / Double(max(pressure.totalMemoryBytes, 1)), 1),
-                    color: .red
+                    // Swap in use is normal; macOS parks idle memory there.
+                    // It is only bad news when memory is short as well.
+                    color: Self.color(for: pressure.memoryLevel, fallback: .green)
                 )
             }
             if let diskBytesPerSecond, diskBytesPerSecond > 1024 * 1024 {
@@ -135,7 +137,7 @@ struct SystemPressureView: View {
                 ShareBar(fraction: fraction, color: color, width: 200, height: 4)
                 Text(caption)
                     .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
 
@@ -191,10 +193,10 @@ struct StallRow: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(Fmt.clock(episode.start))
+                    Text(Fmt.moment(episode.start))
                         .font(.callout)
                         .numeric()
-                    Text(Fmt.hoursMinutes(episode.duration / 3600))
+                    Text(Fmt.duration(episode.duration))
                         .font(.caption)
                         .numeric()
                         .foregroundStyle(.secondary)
@@ -205,20 +207,20 @@ struct StallRow: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                if let culprit = episode.primaryContributor {
+                if let culprit = episode.primaryContributor, culprit.isPlausibleCulprit() {
                     Text(blame(culprit))
                         .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                } else if let heavy = episode.heavyProcesses.first(where: { !$0.isAgentMember }) {
+                } else if let heavy = episode.heavyProcesses.first(where: { !$0.isAgentMember && $0.isNotable }) {
                     Text(blame(heavy))
                         .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if episode.longestStarvedSeconds > 0 {
                     // The strongest signal there is, so it is said plainly.
-                    Text("unresponsive for \(Fmt.hoursMinutes(episode.longestStarvedSeconds / 3600)) — BatteryScope could not run")
+                    Text("unresponsive for \(Fmt.duration(episode.longestStarvedSeconds)) — BatteryScope could not run")
                         .font(.caption2)
                         .foregroundStyle(.red)
                         .fixedSize(horizontal: false, vertical: true)
@@ -247,7 +249,7 @@ struct StallRow: View {
     /// is Spotlight rather than anything the user launched.
     private func blame(_ heavy: HeavyProcess) -> String {
         var parts: [String] = []
-        if let memory = heavy.peakResidentBytes {
+        if heavy.holdsNotableMemory, let memory = heavy.peakResidentBytes {
             var text = Fmt.bytes(memory)
             if let share = heavy.memoryShareOfMachine {
                 text += " (\(Fmt.percent(share * 100)))"
@@ -257,7 +259,7 @@ struct StallRow: View {
         if heavy.peakCPUCores >= 0.5 {
             parts.append(String(format: "%.1f cores", heavy.peakCPUCores))
         }
-        if let disk = heavy.peakDiskBytesPerS, disk > 1024 * 1024 {
+        if let disk = heavy.peakDiskBytesPerS, heavy.movesNotableDisk {
             parts.append("\(Fmt.bytes(Int64(disk)))/s disk")
         }
         let detail = parts.isEmpty ? "" : " — " + parts.joined(separator: ", ")

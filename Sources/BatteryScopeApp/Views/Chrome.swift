@@ -37,7 +37,7 @@ struct PanelSection<Content: View, Accessory: View>: View {
             if let footnote {
                 Text(footnote)
                     .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -90,7 +90,7 @@ struct Footnote: View {
     var body: some View {
         Text(text)
             .font(.caption2)
-            .foregroundStyle(.tertiary)
+            .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
     }
 }
@@ -133,7 +133,7 @@ struct CommandBox: View {
                 .font(.system(.callout, design: .monospaced))
                 .textSelection(.enabled)
                 .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .minimumScaleFactor(0.65)
             Spacer(minLength: 8)
             if isOffscreenRender {
                 // Like the segmented pickers, a borderless NSButton's bezel

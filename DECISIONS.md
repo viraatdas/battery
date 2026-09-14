@@ -42,3 +42,9 @@ Shared, agent-authored log of cross-cutting decisions the fleet must honor. The 
   - Expose SQL-level aggregation from SQLiteStore [out of lane] — if windows ever grow past ~7 days, add `GROUP BY` fetches inside Store.swift and point `StoreQueries` at them; the current pass is linear but reads every row.
   - Helper-merge table is heuristic [in lane, low priority] — `AppNameNormalizer` strips ` Helper*`, maps `com.apple.WebKit.*` and `Safari Web Content` to Safari, and drops role parentheticals. Unusual apps that legitimately end in "Helper" will merge into a shorter name.
 - **By:** n2 · 2026-08-14
+## worker: Menu bar now shows battery % dropped over the
+- **Did:** Menu bar now shows battery % dropped over the last 30 min on battery (e.g. −7.4%/30m, or −1.1%/8m since unplugging), computed from raw mAh. Clicking opens a new Drain trend panel: least-squares slope (%/hr) over 30 min, pace badge (Light/Moderate/Heavy/Very heavy), comparison with the 7-day median rate, climbing/easing-off vs last 10 min, a charge chart with the fitted line, and a rolling 5-min slope (derivative) chart. 388 tests pass (23 new); offscreen self-test renders all states in light and dark; installed app verified running with the new label via accessibility.
+- **Interfaces:** BatteryCore: public struct DrainTrend (make(samples:now:usualPctPerHour:options:), usualPctPerHour(samples:now:lookback:options:), drop/fit/shortFit/pace/direction/timesUsual/charge/rate). BatteryScopeApp: Snapshot.trend, MenuBarSummary(sample:trend:), TrendText, Fmt.drop, DrainTrendView, UsualDrainCache.
+- **Delivery:** verified; macos-app; target=local menu bar app (LaunchAgent com.batteryscope.menubar); revision=57696f1 + uncommitted working-copy changes; verifiedAt=2026-09-14T12:07:00-07:00; checks=4
+- **By:** worker · 2026-09-14T19:07:59.430Z
+

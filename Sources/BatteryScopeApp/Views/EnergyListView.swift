@@ -11,9 +11,10 @@ import SwiftUI
 /// also what the terminal shows in its own title.
 struct EnergyListView: View {
     var ranking: EnergyRanking.Result
-    var windowTitle: String
     /// Logical cores on this Mac, so the denominator can be stated in full.
     var cpuCount: Int?
+    /// Called after a quit, so the list can be re-read.
+    var onAction: () -> Void = {}
 
     /// Bars are drawn against 100% of the machine rather than against the
     /// biggest row, so a quiet machine looks quiet instead of making its
@@ -42,26 +43,32 @@ struct EnergyListView: View {
         guard !ranking.isEmpty else { return nil }
         switch ranking.basis {
         case .energy:
-            return "Share of measured energy over the last few minutes."
+            return "Share of measured energy over the last ten minutes. Right-click a row, or use ⋯, to quit it."
         case .cpu:
             // The denominator is stated, because a percentage whose base is
             // unstated is the kind of confident wrong number this app exists to
             // avoid — and for a while this one was exactly that.
-            var text = "Share of this Mac's CPU"
+            var text = "Share of this Mac's CPU over the last ten minutes"
             if let cores = ranking.machineCores {
                 text += String(format: ", which averaged %.1f", cores)
                 if let cpuCount { text += " of \(cpuCount)" }
                 text += " cores busy"
             }
-            text += ". macOS will not let an unprivileged sampler read the CPU of "
-                + "root-owned processes, so kernel work and system daemons share one "
-                + "row. To break that row down: sudo ./Scripts/install-daemon.sh"
+            text += "."
+            if !ranking.isPrivileged {
+                text += " macOS will not let an unprivileged sampler read the CPU of "
+                    + "root-owned processes, so kernel work and system daemons share one "
+                    + "row. To break that row down: \(SamplerInstall.command)"
+            }
             return text
         }
     }
 
     private func line(_ row: EnergyRanking.Row) -> some View {
         let isRemainder = row.kind == .remainder
+        let target = ProcessActions.resolve(row)
+        let exited = row.kind == .application && row.pid != nil
+            && ProcessActions.executablePath(row.pid!) == nil
         return HStack(spacing: 10) {
             Image(systemName: symbol(for: row))
                 .font(.system(size: 11))
@@ -81,6 +88,11 @@ struct EnergyListView: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
+                    if exited {
+                        Text("not running")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                    }
                     Spacer(minLength: 4)
                 }
                 ShareBar(
@@ -97,7 +109,10 @@ struct EnergyListView: View {
                 .font(.callout)
                 .numeric()
                 .foregroundStyle(isRemainder ? Color.secondary : Color.primary)
+
+            ProcessActionsButton(target: target, onAction: onAction)
         }
+        .processActionsContextMenu(target, onAction: onAction)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibilityLabel(row))
         .help(helpText(row))

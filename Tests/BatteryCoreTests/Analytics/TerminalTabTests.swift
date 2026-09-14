@@ -190,6 +190,24 @@ final class TerminalTabTests: XCTestCase {
         XCTAssertEqual(ranking.rows.first?.label, "Safari", "ranked by energy, not CPU")
     }
 
+    func testApplicationRowCarriesTheNewestLaunchedPid() {
+        // A renderer under Arc, sampled twice; Arc restarted in between.
+        let first = [
+            sample("Arc", pid: 500, ppid: 1, cores: 0.2),
+            sample("Browser Helper (Renderer)", pid: 501, ppid: 500, cores: 1),
+        ]
+        var later = sample("Arc", pid: 700, ppid: 1, cores: 0.2)
+        var laterRenderer = sample("Browser Helper (Renderer)", pid: 701, ppid: 700, cores: 1)
+        later.timestampMs += 30_000
+        laterRenderer.timestampMs += 30_000
+
+        let ranking = EnergyRanking.rank(samples: first + [later, laterRenderer])
+        let arc = ranking.rows.first { $0.label == "Arc" }
+        XCTAssertEqual(arc?.pid, 700, "the launched app, from the newest tick")
+        XCTAssertEqual(arc?.processName, "Arc")
+        XCTAssertEqual(arc?.lastSeenMs, later.timestampMs)
+    }
+
     func testIdleMachineRanksNothingRatherThanNoise() {
         // Every process ticking over at a thousandth of a core. Ranking that
         // produces a confident list of daemons that means nothing.
@@ -277,6 +295,13 @@ final class TerminalTabTests: XCTestCase {
         XCTAssertEqual(others?.sharePct ?? 0, 37.5, accuracy: 0.5, "5 measured − 2 listed, of 8")
         XCTAssertEqual(system?.sharePct ?? 0, 37.5, accuracy: 0.5, "8 machine − 5 readable, of 8")
         XCTAssertEqual(system?.label, "System & root processes")
+        let asRoot = EnergyRanking.rank(
+            samples: samples, machineCores: 8, processCores: 5, isPrivileged: true
+        )
+        XCTAssertEqual(
+            asRoot.rows.first { $0.id == "system" }?.label, "Kernel & short-lived processes",
+            "a root sampler already reads every root process"
+        )
         XCTAssertEqual(
             ranking.rows.compactMap(\.sharePct).reduce(0, +), 100, accuracy: 0.5,
             "and the three together are the whole machine"

@@ -328,3 +328,64 @@ public struct PressureSample: Codable, Sendable, Hashable {
         return min(max(used / Double(totalMemoryBytes), 0), 1)
     }
 }
+
+/// GPU time one process used over a tick, credited to the app that launched it.
+///
+/// Read from the GPU driver's per-client accounting, which needs no root.
+/// `pid`/`name` are the process holding the GPU (often a helper, like Chrome's
+/// GPU process); `app*` are its ancestor just below launchd — what a person
+/// would quit.
+public struct GPUSample: Codable, Sendable, Hashable {
+    public var timestampMs: Int64
+    public var pid: Int32
+    public var name: String
+    public var appPid: Int32
+    /// The launched app's executable name, used to re-check the pid before acting.
+    public var appProcess: String
+    /// What to call it: the `.app` bundle's name, else the executable's.
+    public var appName: String
+    public var appPath: String?
+    /// GPU milliseconds per wall second; 1000 is one GPU fully busy.
+    public var gpuMsPerS: Double
+
+    public init(
+        timestampMs: Int64, pid: Int32, name: String, appPid: Int32,
+        appProcess: String, appName: String, appPath: String?, gpuMsPerS: Double
+    ) {
+        self.timestampMs = timestampMs
+        self.pid = pid
+        self.name = name
+        self.appPid = appPid
+        self.appProcess = appProcess
+        self.appName = appName
+        self.appPath = appPath
+        self.gpuMsPerS = gpuMsPerS
+    }
+}
+
+/// One app's GPU use over a span.
+public struct GPUUsage: Sendable, Hashable, Identifiable {
+    public var appName: String
+    /// Averaged over every tick in the span, 0...1000 per GPU.
+    public var meanGPUMsPerS: Double
+    public var peakGPUMsPerS: Double
+    public var appPid: Int32
+    public var appProcess: String
+    public var appPath: String?
+
+    public var id: String { appName }
+    /// Share of the GPU's time, 0...100.
+    public var meanPercent: Double { meanGPUMsPerS / 10 }
+
+    public init(
+        appName: String, meanGPUMsPerS: Double, peakGPUMsPerS: Double,
+        appPid: Int32, appProcess: String, appPath: String?
+    ) {
+        self.appName = appName
+        self.meanGPUMsPerS = meanGPUMsPerS
+        self.peakGPUMsPerS = peakGPUMsPerS
+        self.appPid = appPid
+        self.appProcess = appProcess
+        self.appPath = appPath
+    }
+}

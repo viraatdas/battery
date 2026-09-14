@@ -2,7 +2,7 @@ import BatteryCore
 import Charts
 import SwiftUI
 
-/// The day as five-minute bars, each one openable.
+/// The window as bars, each one openable: five minutes, or an hour over a week.
 ///
 /// The chart it replaces plotted battery percentage and watts on one frame with
 /// two different y-scales, mostly over hours it had no data for, and answered
@@ -47,11 +47,15 @@ struct ActivityChartView: View {
         }
     }
 
+    private var sliceSeconds: TimeInterval { ActivityTimeline.sliceSeconds(for: window) }
+    private var sliceName: String { sliceSeconds >= 3600 ? "one-hour" : "five-minute" }
+    private var spansDays: Bool { window.hours > 48 }
+
     private var emptyMessage: String {
         switch metric {
         case .power:
             return "Nothing to plot for \(windowTitle) — your Mac was plugged in the whole time, "
-                + "so no energy left the battery to measure. Switch to CPU."
+                + "so no energy left the battery to measure."
         case .cpu, .memory, .disk:
             return "No samples yet for \(windowTitle). The sampler writes one every five seconds."
         }
@@ -61,14 +65,14 @@ struct ActivityChartView: View {
         guard !plotted.isEmpty else { return nil }
         // Say so when the window is mostly empty, rather than letting a lone
         // bar at one edge imply the rest of the range was idle.
-        let covered = Double(plotted.count) * 300
+        let covered = Double(plotted.count) * sliceSeconds
         let span = window.end.timeIntervalSince(window.start)
         if span > 0, covered / span < 0.25 {
             return "Only \(Fmt.hoursMinutes(covered / 3600)) of \(windowTitle) has been sampled so far. "
                 + "Click a slice to see what was running."
         }
         if selectedSlice != nil { return nil }
-        return "Five-minute slices. Click one to see what was running."
+        return "\(sliceName.prefix(1).uppercased() + sliceName.dropFirst()) slices. Click one to see what was running."
     }
 
     @ViewBuilder
@@ -92,10 +96,13 @@ struct ActivityChartView: View {
     private var chart: some View {
         Chart {
             ForEach(plotted) { slice in
-                BarMark(
+                // A rectangle from zero. `BarMark` given a span on x and a
+                // single y draws a fixed-height dash floating at the value.
+                RectangleMark(
                     xStart: .value("From", slice.start),
                     xEnd: .value("To", slice.end),
-                    y: .value(metric.axisLabel, metric.value(of: slice, machine: machine) ?? 0)
+                    yStart: .value(metric.axisLabel, 0),
+                    yEnd: .value(metric.axisLabel, metric.value(of: slice, machine: machine) ?? 0)
                 )
                 .foregroundStyle(color(for: slice))
                 // The selected bar keeps full opacity while the rest recede, so
@@ -112,9 +119,22 @@ struct ActivityChartView: View {
         .chartXScale(domain: window.start...window.end)
         .chartYAxisLabel(metric.axisLabel, position: .leading)
         .chartXAxis {
-            AxisMarks(values: .automatic(desiredCount: 5)) { value in
-                AxisGridLine()
-                AxisValueLabel(format: .dateTime.hour().minute())
+            if spansDays {
+                // One label per day, named: the time at midnight is the same
+                // for all seven.
+                AxisMarks(values: .stride(by: .day)) { value in
+                    AxisGridLine()
+                    if let date = value.as(Date.self), hasRoomForLabel(at: date) {
+                        AxisValueLabel { Text(Fmt.weekday(date)) }
+                    }
+                }
+            } else {
+                AxisMarks(values: .automatic(desiredCount: 5)) { value in
+                    AxisGridLine()
+                    if let date = value.as(Date.self), hasRoomForLabel(at: date) {
+                        AxisValueLabel { Text(Fmt.clock(date)) }
+                    }
+                }
             }
         }
         .chartOverlay { proxy in
@@ -128,7 +148,14 @@ struct ActivityChartView: View {
             }
         }
         .frame(height: 120)
-        .accessibilityLabel("Activity over \(windowTitle), five-minute slices")
+        .accessibilityLabel("Activity over \(windowTitle), \(sliceName) slices")
+    }
+
+    /// A label starts at its tick and runs right, so one near the edge is cut
+    /// to an ellipsis. Better none than half of one.
+    private func hasRoomForLabel(at date: Date) -> Bool {
+        let span = window.end.timeIntervalSince(window.start)
+        return window.end.timeIntervalSince(date) >= span * 0.09
     }
 
     /// Maps a tap to the slice under it. Snapping to the nearest slice rather

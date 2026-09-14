@@ -18,7 +18,10 @@ struct BatteryScopeApp: App {
         MenuBarExtra {
             PopoverView(model: model)
         } label: {
-            MenuBarLabelView(summary: MenuBarSummary(sample: model.snapshot?.latest))
+            MenuBarLabelView(summary: MenuBarSummary(
+                sample: model.glance.latest,
+                trend: model.glance.trend
+            ))
         }
         .menuBarExtraStyle(.window)
     }

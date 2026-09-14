@@ -79,6 +79,10 @@ enum SelfTest {
         check("onboarding/too-few-samples", OnboardingView(reason: .tooFewSamples(1)))
         check("failure", FailureView(message: "unable to open database file") {})
 
+        check("energy-outage", EnergyOutageView(
+            stoppedAt: Date().addingTimeInterval(-19 * 86_400), now: Date()
+        ).padding(.vertical, 12))
+
         // The stall sections, driven from constructed data rather than the live
         // database. A healthy Mac has no stall to render, so without this the
         // one layout that only appears when something has gone wrong would be
@@ -110,6 +114,31 @@ enum SelfTest {
             onDismiss: {}
         ))
 
+        // Drain trend states. The live database only ever shows whichever one
+        // this Mac happens to be in, and on power it shows none.
+        for (name, trend) in [
+            ("trend/speeding-up", SelfTestFixtures.trend(early: 7, late: 28, usual: 7.5)),
+            ("trend/light", SelfTestFixtures.trend(early: 4, late: 4, usual: 7.5)),
+            ("trend/no-history", SelfTestFixtures.trend(early: 14, late: 14, usual: nil)),
+        ] {
+            guard let trend else {
+                print("FAIL \(name) — fixture produced no trend")
+                failures += 1
+                continue
+            }
+            check(name, DrainTrendView(trend: trend))
+            print("     menu bar: \(MenuBarSummary(sample: SelfTestFixtures.onBattery, trend: trend).text)")
+        }
+
+        check("gpu/busy", GPUListView(usage: [
+            GPUUsage(appName: "DigUp", meanGPUMsPerS: 620, peakGPUMsPerS: 980,
+                     appPid: 999_991, appProcess: "DigUp", appPath: "/Applications/DigUp.app/Contents/MacOS/DigUp"),
+            GPUUsage(appName: "Google Chrome", meanGPUMsPerS: 140, peakGPUMsPerS: 210,
+                     appPid: 999_992, appProcess: "Google Chrome", appPath: nil),
+            GPUUsage(appName: "WindowServer", meanGPUMsPerS: 95, peakGPUMsPerS: 120,
+                     appPid: 999_993, appProcess: "WindowServer", appPath: nil),
+        ]))
+
         for choice in WindowChoice.allCases {
             let model = AppModel(startTimer: false)
             model.applyForTesting(AppModel.load(choice: choice, now: Date()))
@@ -139,6 +168,42 @@ enum SelfTestFixtures {
     private static let gigabyte: Int64 = 1024 * 1024 * 1024
 
     static let machine = MachineProfile(totalMemoryBytes: 24 * gigabyte, cpuCount: 14)
+
+    static let onBattery = BatterySample(
+        timestampMs: Int64(Date().timeIntervalSince1970 * 1000),
+        percent: 71, isCharging: false, externalPower: false, wattsDrawn: -18,
+        voltageMv: 12_000, amperageMa: -1_500, cycleCount: 120, maxCapacityPct: 96
+    )
+
+    /// Two hours: half an hour charging, then on battery at `early` %/hr until
+    /// the last ten minutes, which run at `late`. The raw counter carries a
+    /// small deterministic wobble, as real ones do.
+    static func trend(early: Double, late: Double, usual: Double?) -> DrainTrend? {
+        let now = Date()
+        let capacity = 7_800.0
+        var charge = 64.0
+        var samples: [BatterySample] = []
+        for step in stride(from: -7200.0, through: 0, by: 30) {
+            let onPower = step < -5400
+            let rate = onPower ? -30 : (step < -600 ? early : late)
+            charge -= rate * 30 / 3600
+            let wobble = sin(step / 97) * 2
+            samples.append(BatterySample(
+                timestampMs: Int64((now.addingTimeInterval(step).timeIntervalSince1970 * 1000).rounded()),
+                percent: charge.rounded(),
+                isCharging: onPower,
+                externalPower: onPower,
+                wattsDrawn: onPower ? 25 : -rate * 0.75,
+                voltageMv: 12_000,
+                amperageMa: onPower ? 2_000 : -1_000,
+                cycleCount: 120,
+                maxCapacityPct: 96,
+                rawCurrentMah: charge / 100 * capacity + wobble,
+                rawMaxMah: capacity
+            ))
+        }
+        return DrainTrend.make(samples: samples, now: now, usualPctPerHour: usual)
+    }
 
     static let pressure = PressureSample(
         timestampMs: Int64(Date().timeIntervalSince1970 * 1000),

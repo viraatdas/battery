@@ -6,8 +6,72 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## Unreleased
 
+### Added
+
+- **The menu bar shows what the last half hour cost.** On battery it reads
+  `−6.2%/30m` instead of instantaneous watts, or the span since you unplugged
+  when that is shorter. Measured on the raw mAh counter, because macOS's
+  integer percent wanders by two points on its own.
+- **Drain trend panel.** A least-squares slope over the last 30 minutes, rated
+  Light / Moderate / Heavy / Very heavy, compared with your median rate over
+  the past week, and flagged when the last ten minutes are climbing or easing
+  off. Charted as charge with the fitted line over it, and as a rolling
+  five-minute slope — the derivative — against your usual rate.
+
+- **GPU use per app.** The sampler reads each process's GPU time from the GPU
+  driver (no root needed), credits it to the app that launched it, and the panel
+  lists what is keeping the GPU busy. Found on the first read: a local-model
+  indexer holding 49% of the GPU, invisible to every existing list because CPU
+  ranking has no GPU in it and energy impact folds it in with CPU.
+- **Quit from the list.** Every app row has a ⋯ menu and right-click menu with
+  Quit, Force Quit, and Show in Finder. It acts on the app you launched, not the
+  helper; re-checks the pid is still the same program first; and is never
+  offered for processes you do not own.
+
 ### Fixed
 
+- **Per-app energy stopped after about half a day.** Each powermetrics reading
+  left both of its output pipes open. After about 1,270 readings the daemon was
+  out of file descriptors and every later launch failed, until a restart bought
+  another half day. The runner now closes what it opens, drains its autorelease
+  pool, and kills a powermetrics that ignores the polite signal.
+- **The panel says when per-app energy has stopped**, and how to restart it.
+- **The power list never ranked by measured energy**, even with the root daemon
+  running: it read the rows that carry CPU but no energy. It now uses the
+  powermetrics rows when they cover the last ten minutes, and CPU otherwise.
+- **Most reported stalls were not stalls.** macOS's memory *warning*, which a
+  busy Mac sits in for hours, counted as one by itself; so did reading files
+  quickly, and five megabytes of swap. Episodes also ran straight through sleep.
+  One ordinary week went from 148 stalls and 48 hours to 99 and under one hour.
+- Stalls are only pinned on a session that held a substantial share of the Mac,
+  in the pressure panel as well as the insights.
+- With the root daemon installed, the list no longer blames unreadable root
+  processes or suggests installing it.
+- The week view draws hourly bars labelled by day, not two thousand slivers
+  labelled "12:00 AM" seven times. Stall and insight times name the day.
+- The activity chart draws bars. It was drawing dashes floating at each value.
+- A CPU stall names the busiest process, not the one holding the most memory,
+  and nothing is named when nothing was heavy.
+- The database file shrinks after old rows are thinned; SQLite keeps the freed
+  pages otherwise.
+- Header no longer reads "Charging · Charging"; small print is legible.
+- **The app was one of the larger energy users on the machine it measured.**
+  It rebuilt the full report every 15 seconds with the panel closed. The menu
+  bar now reads two hours of battery rows; the report is built only while the
+  panel is open, and builds several times faster: tracked rows are thinned in
+  SQL for the session timeline, and only the stalls on screen get attribution,
+  each from its own rows (it was quadratic). A week went from 11 s to 2.9 s;
+  the default 6 h window takes 0.4 s.
+- **The database grew a gigabyte a month**, almost all of it tracked rows at a
+  hundred-odd per 30-second tick. Rows older than a day are now thinned to one
+  tick per five minutes, a day at a time, resuming where they left off.
+- **Sampler failures were invisible.** Errors went only to the unified log,
+  which recorded nothing, so per-app energy rows stopped for hours with an
+  empty `daemon.log`. Failures now go to `daemon.log` when they start, change,
+  and every ten minutes, and recovery is logged too.
+- **One bad byte dropped every process for the tick.** Invalid UTF-8 in a
+  single process name, or trailing output after the plist separator, failed the
+  whole powermetrics document. The parser now repairs and retries.
 - **Percentages were shares of what the tool tracked, not of your Mac.** A row
   reading "Arc 75%" meant 75% of the 0.6 cores the list happened to see, on a
   machine using 3. Shares are now against measured machine-wide CPU, so 40%

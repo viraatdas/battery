@@ -24,7 +24,7 @@ struct MenuBarSummary: Equatable {
         self.accessibility = accessibility
     }
 
-    init(sample: BatterySample?) {
+    init(sample: BatterySample?, trend: DrainTrend? = nil) {
         guard let sample else { self = .placeholder; return }
 
         if sample.isCharging || sample.externalPower {
@@ -39,8 +39,21 @@ struct MenuBarSummary: Equatable {
             return
         }
 
-        // Discharging: the draw is the number worth a permanent slot in the menu
-        // bar, because it is the one that changes when you close a tab.
+        // Discharging: how much the last half hour cost is the number worth a
+        // permanent slot. Instantaneous watts swing with every tab switch; a
+        // thirty-minute drop is what you can hold up against the day.
+        if let trend, trend.isOnBattery, let drop = trend.drop {
+            let level = Fmt.percent(sample.percent)
+            self.init(
+                symbol: MenuBarSummary.batterySymbol(for: sample.percent),
+                text: TrendText.menuBar(drop, window: trend.recentSeconds),
+                accessibility: "On battery, \(level), down \(Fmt.drop(drop.percent).replacingOccurrences(of: "−", with: "")) "
+                    + TrendText.caption(drop, window: trend.recentSeconds)
+            )
+            return
+        }
+
+        // Too little time on battery for a drop yet: fall back to the draw.
         let draw = abs(sample.wattsDrawn)
         if draw > 0.05 {
             self.init(
@@ -114,6 +127,10 @@ struct StatusSummary {
         }
         return "\(Fmt.hoursMinutes(hoursRemaining)) left"
     }
+
+    /// Whether `remainingText` adds anything to `stateText`. Plugged in it only
+    /// repeats it, and "Charging" twice in one header reads as a glitch.
+    var showsRemaining: Bool { !isCharging && !externalPower }
 
     var freshnessText: String {
         guard let sampleAge else { return "No samples yet" }

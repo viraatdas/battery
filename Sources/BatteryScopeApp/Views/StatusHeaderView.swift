@@ -37,12 +37,14 @@ struct StatusHeaderView: View {
             }
 
             HStack(spacing: 6) {
-                Text(status.remainingText)
-                    .font(.callout)
-                    .numeric()
-                    .foregroundStyle(.primary)
-                Text("·")
-                    .foregroundStyle(.quaternary)
+                if status.showsRemaining {
+                    Text(status.remainingText)
+                        .font(.callout)
+                        .numeric()
+                        .foregroundStyle(.primary)
+                    Text("·")
+                        .foregroundStyle(.quaternary)
+                }
                 HStack(spacing: 4) {
                     if status.isStale {
                         Image(systemName: "exclamationmark.triangle.fill")

@@ -19,6 +19,14 @@ public final class Sampler {
     private var lastPruneAt: Date?
     /// Set once so the degraded-mode explanation is printed a single time.
     private var warnedAboutPrivileges = false
+    /// The previous tick's GPU counters, for differencing.
+    private var previousGPU: (at: Date, clients: [Int32: GPUUsageReader.Client])?
+    /// Set while old tracked rows still need thinning; cleared once caught up.
+    private var thinningBacklog = true
+    /// The last line written to the log per failure kind, and when — so a
+    /// failure that repeats every tick is reported when it starts, when it
+    /// changes, and every ten minutes, rather than 2,880 times a day.
+    private var lastReported: [String: (message: String, at: Date)] = [:]
 
     public init(configuration: Configuration, store: SQLiteStore) {
         self.configuration = configuration
@@ -42,6 +50,7 @@ public final class Sampler {
         } catch {
             battery = nil
             log.error("battery sample failed: \(String(describing: error), privacy: .public)")
+            report("battery", String(describing: error))
         }
 
         samplePressure(timestampMs: timestampMs)
@@ -52,8 +61,73 @@ public final class Sampler {
         // plugged in is exactly the case worth recording.
         let processTable = ProcessTableReader.snapshot()
         sampleTrackedProcesses(timestampMs: timestampMs, snapshot: processTable)
+        sampleGPU(timestampMs: timestampMs, now: now, processTable: processTable)
         sampleProcesses(timestampMs: timestampMs, battery: battery, processTable: processTable)
         pruneIfDue(now: now)
+        thinIfBehind(now: now)
+    }
+
+    // MARK: - Failure reporting
+
+    /// Writes a failure to stderr — which launchd sends to `daemon.log` — as
+    /// well as to the unified log. The unified log alone left a month of
+    /// silently dropped process rows with an empty log file to show for it.
+    private func report(_ kind: String, _ message: String, now: Date = Date()) {
+        if let last = lastReported[kind], last.message == message, now.timeIntervalSince(last.at) < 600 {
+            return
+        }
+        lastReported[kind] = (message, now)
+        let stamp = ISO8601DateFormatter().string(from: now)
+        FileHandle.standardError.write(Data("\(stamp) \(kind): \(message)\n".utf8))
+    }
+
+    /// Notes recovery once, so the log shows where a failure stopped.
+    private func recovered(_ kind: String) {
+        guard lastReported.removeValue(forKey: kind) != nil else { return }
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        FileHandle.standardError.write(Data("\(stamp) \(kind): recovered\n".utf8))
+    }
+
+    // MARK: - GPU sampling
+
+    private func sampleGPU(timestampMs: Int64, now: Date, processTable: [Int32: ProcessTableReader.Entry]) {
+        let clients = GPUUsageReader.clients()
+        defer { previousGPU = (now, clients) }
+        guard let previousGPU else { return }
+        let samples = GPUUsageReader.samples(
+            timestampMs: timestampMs,
+            current: clients,
+            previous: previousGPU.clients,
+            elapsedSeconds: now.timeIntervalSince(previousGPU.at),
+            processTable: processTable
+        )
+        do {
+            try store.insert(gpuSamples: samples)
+            recovered("gpu")
+        } catch {
+            report("gpu", String(describing: error))
+        }
+    }
+
+    // MARK: - Thinning
+
+    /// Thins a day of old tracked rows per tick until caught up, then leaves
+    /// it to the hourly prune. A day is a few hundred thousand rows — a second
+    /// or two — where thinning a month at once would hold the write lock for
+    /// minutes and swell the WAL to the size of the table.
+    private func thinIfBehind(now: Date) {
+        guard thinningBacklog else { return }
+        do {
+            thinningBacklog = try store.thinTrackedSamples(before: now.addingTimeInterval(-86_400))
+            // Deleting rows leaves the file its old size. Once caught up, hand
+            // the space back — a no-op unless most of a large file is empty.
+            if !thinningBacklog, try store.compactIfWorthwhile() {
+                log.notice("compacted the database")
+            }
+        } catch {
+            thinningBacklog = false
+            report("thin", String(describing: error))
+        }
     }
 
     // MARK: - Agent sampling
@@ -92,6 +166,7 @@ public final class Sampler {
             log.debug("wrote \(tick.samples.count) tracked samples")
         } catch {
             log.error("tracked sample failed: \(String(describing: error), privacy: .public)")
+            report("tracked", String(describing: error))
         }
     }
 
@@ -118,6 +193,7 @@ public final class Sampler {
                 """)
         } catch {
             log.error("pressure sample failed: \(String(describing: error), privacy: .public)")
+            report("pressure", String(describing: error))
         }
     }
 
@@ -148,11 +224,13 @@ public final class Sampler {
         switch PowermetricsRunner.sampleTasks() {
         case .failure(let failure):
             processLog.error("powermetrics failed: \(failure.description, privacy: .public)")
+            report("powermetrics", failure.description)
         case .success(let data):
             do {
                 let parsed = try PowermetricsParser.parse(data, timestampMs: timestampMs)
                 guard !parsed.isEmpty else {
                     processLog.notice("powermetrics returned no tasks")
+                    report("powermetrics", "returned no tasks (\(data.count) bytes)")
                     return
                 }
                 // Ancestry and resident memory come from the kernel, not from
@@ -161,8 +239,13 @@ public final class Sampler {
                 let samples = ProcessTableReader.enrich(parsed, with: processTable)
                 try store.insert(processSamples: samples)
                 processLog.debug("wrote \(samples.count) process samples")
+                recovered("powermetrics")
             } catch {
                 processLog.error("powermetrics parse/write failed: \(String(describing: error), privacy: .public)")
+                // The first bytes say whether it was the plist or the insert.
+                let head = String(decoding: data.prefix(120), as: UTF8.self)
+                    .replacingOccurrences(of: "\n", with: " ")
+                report("powermetrics", "\(error) — \(data.count) bytes, starting: \(head)")
             }
         }
     }
@@ -185,11 +268,13 @@ public final class Sampler {
     private func pruneIfDue(now: Date) {
         if let lastPruneAt, now.timeIntervalSince(lastPruneAt) < 3600 { return }
         lastPruneAt = now
+        thinningBacklog = true
         do {
             try store.prune(olderThanDays: Configuration.retentionDays, now: now)
             log.debug("pruned samples older than \(Configuration.retentionDays) days")
         } catch {
             log.error("prune failed: \(String(describing: error), privacy: .public)")
+            report("prune", String(describing: error))
         }
     }
 
@@ -210,7 +295,9 @@ public final class Sampler {
             """)
         while true {
             let startedAt = Date()
-            tick(now: startedAt)
+            // This loop never returns, so without a pool of its own everything
+            // Foundation autoreleases during a tick would live forever.
+            autoreleasepool { tick(now: startedAt) }
             sleepUntilNextTick(after: startedAt)
         }
     }
@@ -232,7 +319,9 @@ public final class Sampler {
         while nextPressureAt < nextTickAt {
             let wait = nextPressureAt.timeIntervalSinceNow
             if wait > 0 { Thread.sleep(forTimeInterval: wait) }
-            samplePressure(timestampMs: Int64((Date().timeIntervalSince1970 * 1000).rounded()))
+            autoreleasepool {
+                samplePressure(timestampMs: Int64((Date().timeIntervalSince1970 * 1000).rounded()))
+            }
             nextPressureAt = nextPressureAt.addingTimeInterval(pressureInterval)
         }
 
