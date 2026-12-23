@@ -76,8 +76,34 @@ extension SQLiteStore {
             var category: ProcessCategory
         }
 
+        // Arc and Dia both name their helpers "Browser Helper"; only the
+        // parent says which browser it was.
+        struct Process: Hashable {
+            var timestampMs: Int64
+            var pid: Int32
+        }
+        let helperPrefix = "Browser Helper"
+        var wanted: Set<Process> = []
+        for sample in samples where sample.name.hasPrefix(helperPrefix) {
+            if let ppid = sample.ppid { wanted.insert(Process(timestampMs: sample.timestampMs, pid: ppid)) }
+        }
+        var parents: [Process: ProcessSample] = [:]
+        if !wanted.isEmpty {
+            for sample in samples {
+                let process = Process(timestampMs: sample.timestampMs, pid: sample.pid)
+                if wanted.contains(process) { parents[process] = sample }
+            }
+        }
+
         var accumulator: [Key: ProcessTotals] = [:]
-        for sample in samples {
+        for var sample in samples {
+            if sample.name == EnergyRanking.deadTasksName {
+                sample.category = .background
+            } else if sample.name.hasPrefix(helperPrefix), let ppid = sample.ppid,
+                      let parent = parents[Process(timestampMs: sample.timestampMs, pid: ppid)], ppid > 1 {
+                sample.name = parent.name
+                sample.category = parent.category
+            }
             let key = Key(name: sample.name, category: sample.category)
             if var existing = accumulator[key] {
                 existing.energyImpact += sample.energyImpact

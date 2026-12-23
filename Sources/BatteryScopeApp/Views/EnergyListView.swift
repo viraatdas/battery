@@ -67,8 +67,9 @@ struct EnergyListView: View {
     private func line(_ row: EnergyRanking.Row) -> some View {
         let isRemainder = row.kind == .remainder
         let target = ProcessActions.resolve(row)
-        let exited = row.kind == .application && row.pid != nil
-            && ProcessActions.executablePath(row.pid!) == nil
+        let exited = row.kind == .application
+            // Pid 0 is the kernel, which has no executable and never exits.
+            && row.pid.map { $0 > 0 && ProcessActions.executablePath($0) == nil } ?? false
         return HStack(spacing: 10) {
             Image(systemName: symbol(for: row))
                 .font(.system(size: 11))

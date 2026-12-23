@@ -42,6 +42,28 @@ final class StoreMaintenanceTests: XCTestCase {
         XCTAssertEqual(kept.count, 500)
     }
 
+    func testHelpersAndShortLivedProcessesAreNamedForPeople() throws {
+        let store = try SQLiteStore(path: path, mode: .readWrite)
+        func row(_ pid: Int32, _ name: String, _ category: ProcessCategory, ppid: Int32?) -> ProcessSample {
+            ProcessSample(
+                timestampMs: 1_700_000_000_000, pid: pid, name: name, energyImpact: 10,
+                cpuMsPerS: 1, category: category, ppid: ppid
+            )
+        }
+        try store.insert(processSamples: [
+            row(50, "Dia", .browser, ppid: 1),
+            row(51, "Browser Helper (Aperitif Renderer)", .other, ppid: 50),
+            row(-1, "DEAD_TASKS", .other, ppid: nil),
+        ])
+        let at = Date(timeIntervalSince1970: 1_700_000_000)
+        let usage = Attribution.processUsage(
+            totals: try store.processTotals(from: at, to: at), dischargeWh: 0, percentDrained: 0
+        )
+        XCTAssertEqual(usage.map(\.name), ["Dia", "Short-lived processes"])
+        XCTAssertEqual(usage.map(\.category), [.browser, .background])
+        XCTAssertEqual(usage.first?.energyImpact, 20)
+    }
+
     func testEnergyEligibleTicksIgnoreFullChargeOnPower() throws {
         let store = try SQLiteStore(path: path, mode: .readWrite)
         XCTAssertNil(try store.newestProcessSampleDate())
@@ -64,5 +86,10 @@ final class StoreMaintenanceTests: XCTestCase {
             timestampMs: 1_700_000_000_000, pid: 1, name: "x", energyImpact: 1, cpuMsPerS: 1, category: .other
         )])
         XCTAssertEqual(try store.newestProcessSampleDate(), start)
+        XCTAssertEqual(
+            try store.energyCoverage(from: start.addingTimeInterval(-1), to: start.addingTimeInterval(600)) ?? 0,
+            1.0 / 3, accuracy: 0.001
+        )
+        XCTAssertNil(try store.energyCoverage(from: start.addingTimeInterval(900), to: start.addingTimeInterval(999)))
     }
 }

@@ -52,6 +52,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - The activity chart draws bars. It was drawing dashes floating at each value.
 - A CPU stall names the busiest process, not the one holding the most memory,
   and nothing is named when nothing was heavy.
+- Insights stay quiet about apps when energy was recorded for less than half
+  the window, instead of crediting a few minutes' readings with all of it.
+- "DEAD_TASKS" is called short-lived processes, Dia's helpers count as Dia, and
+  the kernel is no longer marked "not running".
 - The database file shrinks after old rows are thinned; SQLite keeps the freed
   pages otherwise.
 - Header no longer reads "Charging · Charging"; small print is legible.

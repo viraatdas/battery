@@ -8,6 +8,9 @@ import Foundation
 /// is attributed to its parent app.
 public enum AppNameNormalizer {
 
+    /// What `EnergyRanking.deadTasksName` is called in front of a person.
+    public static let shortLivedName = "Short-lived processes"
+
     /// Exact lowercase names that belong to a known parent app.
     static let exactAliases: [String: String] = [
         "safari web content": "Safari",
@@ -21,6 +24,8 @@ public enum AppNameNormalizer {
         "firefox content process": "Firefox",
         "firefoxcp": "Firefox",
         "plugin-container": "Firefox",
+        // powermetrics' bucket for everything that exited mid-sample.
+        "dead_tasks": shortLivedName,
     ]
 
     /// Lowercase prefixes that identify a parent app regardless of the suffix.

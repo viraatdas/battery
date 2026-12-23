@@ -298,12 +298,19 @@ public enum InsightEngine {
                 + "(~\(InsightFormat.percent(top.estimatedPercentPoints)) of battery)"
         }
         detail += ". Energy impact is a relative score, so the watt-hours are an estimate."
+        let isChurn = top.name == AppNameNormalizer.shortLivedName
+        if isChurn {
+            detail += " These are commands that start and exit within seconds, usually run by "
+                + "scripts, builds and coding agents."
+        }
 
         let severity: InsightSeverity = top.sharePct >= 40 ? .warning : .notice
         return Insight(
             id: "top-process",
             severity: severity,
-            title: "\(top.name) is your biggest battery user",
+            title: isChurn
+                ? "\(top.name) are your biggest battery user"
+                : "\(top.name) is your biggest battery user",
             detail: detail,
             score: top.sharePct
         )

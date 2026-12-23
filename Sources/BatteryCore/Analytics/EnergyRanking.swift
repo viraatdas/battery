@@ -116,7 +116,7 @@ public enum EnergyRanking {
                         key: deadTasksName,
                         row: Row(
                             id: deadTasksName,
-                            label: "Short-lived processes",
+                            label: AppNameNormalizer.shortLivedName,
                             detail: "started and exited between samples",
                             kind: .churn,
                             category: .background,

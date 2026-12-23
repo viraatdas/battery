@@ -1124,14 +1124,28 @@ public final class SQLiteStore: @unchecked Sendable {
     /// How many ticks since `date` should have recorded per-process energy:
     /// every one except those plugged in at a full charge, where the sampler
     /// skips powermetrics on purpose.
-    public func energyEligibleTicks(since date: Date) throws -> Int {
+    public func energyEligibleTicks(since date: Date, to end: Date = .distantFuture) throws -> Int {
         lock.lock()
         defer { lock.unlock() }
         return Int(try scalarInt("""
             SELECT count(*) FROM battery_samples
-            WHERE timestamp_ms > \(Self.millis(date))
+            WHERE timestamp_ms > \(Self.millis(date)) AND timestamp_ms <= \(Self.millis(end))
               AND NOT (external_power = 1 AND is_charging = 0 AND percent >= 99.5)
             """) ?? 0)
+    }
+
+    /// Share of `[from, to]`'s ticks that recorded per-process energy, out of
+    /// those that should have. `nil` when none should.
+    public func energyCoverage(from: Date, to: Date) throws -> Double? {
+        let eligible = try energyEligibleTicks(since: from, to: to)
+        guard eligible > 0 else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        let recorded = try scalarInt("""
+            SELECT count(DISTINCT timestamp_ms) FROM process_samples
+            WHERE timestamp_ms > \(Self.millis(from)) AND timestamp_ms <= \(Self.millis(to))
+            """) ?? 0
+        return Double(recorded) / Double(eligible)
     }
 
     /// When a process sample was last written, or `nil` if none ever was. A

@@ -276,6 +276,10 @@ public struct Analytics: Sendable {
             .sorted { $0.start < $1.start }
     }
 
+    /// Share of a window that must have energy readings before insights speak
+    /// for the whole of it.
+    static let minimumEnergyCoverage = 0.5
+
     /// How many stalls get culprits named: the most recent, for the panel, and
     /// the worst, for the insights.
     static let attributedRecentStalls = 5
@@ -387,11 +391,17 @@ public struct Analytics: Sendable {
         let stalls = try stallEpisodes(pressure: pressure)
         let agentSessions = AgentSessions.sessions(timeline: agentTimeline)
 
+        // Fourteen minutes of energy readings say nothing about who used the
+        // battery over six hours, and crediting them with all of it is worse
+        // than staying quiet.
+        let energyIsRepresentative = try store.energyCoverage(from: window.start, to: window.end)
+            .map { $0 >= Self.minimumEnergyCoverage } ?? true
+
         let insights = InsightEngine.insights(InsightContext(
             window: window,
             series: series,
-            processes: allProcesses,
-            categories: categories,
+            processes: energyIsRepresentative ? allProcesses : [],
+            categories: energyIsRepresentative ? categories : [],
             health: health,
             timeZone: options.timeZone,
             thresholds: options.thresholds,
