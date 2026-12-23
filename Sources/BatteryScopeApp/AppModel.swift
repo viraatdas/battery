@@ -118,9 +118,15 @@ enum LoadOutcome: Sendable {
 @MainActor
 final class AppModel: ObservableObject {
 
-    /// Roughly the sampler's own cadence. Fast enough that the menu bar is
-    /// honest, slow enough that a laptop does not pay for its own battery UI.
-    static let refreshInterval: TimeInterval = 15
+    /// With the panel closed only the thirty-minute drop comes from here, and
+    /// that moves slowly. Charge and power source arrive by notification.
+    static let idleInterval: TimeInterval = 60
+    /// With it open, how often to ask whether the sampler has written anything.
+    /// The report is rebuilt only when it has, so this is quick *and* less work
+    /// than rebuilding on a timer that mostly finds nothing new.
+    static let openInterval: TimeInterval = 2
+    /// Rebuild anyway after this long, so a stopped sampler shows as stale.
+    static let maxSnapshotAge: TimeInterval = 60
 
     @Published private(set) var outcome: LoadOutcome = .onboarding(.noDatabase)
     @Published private(set) var isRefreshing = false
@@ -135,11 +141,22 @@ final class AppModel: ObservableObject {
     /// battery rows: milliseconds, where the full report is seconds of CPU.
     @Published private(set) var glance = Glance()
 
+    /// macOS's own reading, updated the moment it changes.
+    @Published private(set) var live: LivePower?
+    private var powerMonitor: LivePowerMonitor?
+
+    /// The menu bar's reading: the sampler's detail with the live charge.
+    var menuBarSample: BatterySample? { live?.applied(to: glance.latest) ?? glance.latest }
+
     /// The full report is only worth building while someone is looking at it.
     /// Rebuilding it every fifteen seconds with the panel closed made this app
     /// one of the larger energy users on the machine it was measuring.
     @Published var isPanelOpen = false {
-        didSet { if isPanelOpen, !oldValue { refresh() } }
+        didSet {
+            guard isPanelOpen != oldValue else { return }
+            if isPanelOpen { refresh() }
+            if timer != nil { scheduleTimer() }
+        }
     }
     private var glanceInFlight = false
     @Published var choice: WindowChoice = .last6Hours {
@@ -165,15 +182,47 @@ final class AppModel: ObservableObject {
 
     init(startTimer: Bool = true) {
         guard startTimer else { return }
+        live = LivePower.read()
+        powerMonitor = LivePowerMonitor { [weak self] power in
+            guard let self, power != self.live else { return }
+            let switched = power?.externalPower != self.live?.externalPower
+            self.live = power
+            if switched { self.refreshGlance() }
+        }
         refreshGlance()
-        timer = Timer.scheduledTimer(withTimeInterval: Self.refreshInterval, repeats: true) { [weak self] _ in
+        scheduleTimer()
+    }
+
+    private func scheduleTimer() {
+        timer?.invalidate()
+        let interval = isPanelOpen ? Self.openInterval : Self.idleInterval
+        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
-        timer?.tolerance = 3
+        // Slack lets macOS fold this into a wakeup it was making anyway.
+        timer?.tolerance = interval / 4
     }
 
     private func tick() {
-        if isPanelOpen { refresh() } else { refreshGlance() }
+        if isPanelOpen { refreshIfNew() } else { refreshGlance() }
+    }
+
+    /// Rebuilds the report if the sampler has written since the last one.
+    private func refreshIfNew() {
+        guard !inFlight else { return }
+        guard let snapshot, Date().timeIntervalSince(snapshot.generatedAt) < Self.maxSnapshotAge else {
+            refresh()
+            return
+        }
+        let path = snapshot.databasePath
+        let seen = snapshot.latest?.timestampMs
+        Task.detached(priority: .utility) {
+            let now = Date()
+            guard let store = try? SQLiteStore(path: path, mode: .readOnly),
+                  let newest = try? store.latestBatterySample(asOf: now, lookback: 120),
+                  newest.timestampMs != seen else { return }
+            await MainActor.run { if self.isPanelOpen { self.refresh() } }
+        }
     }
 
     func refreshGlance() {
@@ -227,7 +276,9 @@ final class AppModel: ObservableObject {
         isRefreshing = true
         let choice = self.choice
         let now = Date()
-        Task.detached(priority: .utility) {
+        // Someone is looking at the panel; `.utility` would put this on the
+        // efficiency cores and make them wait.
+        Task.detached(priority: .userInitiated) {
             let result = AppModel.load(choice: choice, now: now)
             await MainActor.run {
                 self.outcome = result

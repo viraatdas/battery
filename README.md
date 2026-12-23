@@ -168,8 +168,8 @@ open dist/BatteryScope.app
 ```
 
 The app is menu-bar-only (`LSUIElement`), so it shows no Dock icon. On battery it
-shows how much charge the last 30 minutes cost (`−6.2%/30m`, or `−1.1%/8m` if you
-unplugged eight minutes ago); click it for the drain trend — the fitted slope in
+shows your charge and what the last 30 minutes cost (`62% ↓6.2%`, or `62% ↓1.1%/8m`
+if you unplugged eight minutes ago); click it for the drain trend — the fitted slope in
 %/hr, whether that is heavy and how it compares with your usual week, and whether
 it is climbing — then the full breakdown.
 

@@ -91,7 +91,7 @@ public final class SQLiteStore: @unchecked Sendable {
     /// which is what tells "processes the list left out" apart from "CPU no
     /// per-process tool can attribute at all". Half a busy machine is the
     /// latter, and without this the two are indistinguishable.
-    public static let schemaVersion: Int32 = 9
+    public static let schemaVersion: Int32 = 10
 
     private let db: OpaquePointer
     private let lock = NSLock()
@@ -406,6 +406,11 @@ public final class SQLiteStore: @unchecked Sendable {
                         value  INTEGER NOT NULL
                     )
                     """)
+            }
+            if version < 10 {
+                // Nothing has ever queried by name, and keeping this up to date
+                // cost as much as storing half the table again.
+                try exec("DROP INDEX IF EXISTS idx_process_samples_name_ts")
             }
             try exec("PRAGMA user_version = \(Self.schemaVersion)")
             try exec("COMMIT")
@@ -747,19 +752,42 @@ public final class SQLiteStore: @unchecked Sendable {
         bucketSeconds: Int64 = 300,
         maxChunkSeconds: Int64 = 86_400
     ) throws -> Bool {
-        guard hasTrackedTable, hasGPUTable else { return false }
+        guard hasTrackedTable else { return false }
+        return try thin("tracked_samples", marker: "tracked_thinned_through_ms",
+                        before: before, bucketSeconds: bucketSeconds, maxChunkSeconds: maxChunkSeconds)
+    }
+
+    /// The same for the powermetrics rows, which cover every process and so
+    /// grow fastest of all: a few hundred thousand rows a day.
+    @discardableResult
+    public func thinProcessSamples(
+        before: Date,
+        bucketSeconds: Int64 = 300,
+        maxChunkSeconds: Int64 = 86_400
+    ) throws -> Bool {
+        try thin("process_samples", marker: "process_thinned_through_ms",
+                 before: before, bucketSeconds: bucketSeconds, maxChunkSeconds: maxChunkSeconds)
+    }
+
+    private func thin(
+        _ table: String,
+        marker markerKey: String,
+        before: Date,
+        bucketSeconds: Int64,
+        maxChunkSeconds: Int64
+    ) throws -> Bool {
+        guard hasGPUTable else { return false }
         lock.lock()
         defer { lock.unlock() }
 
         let bucketMs = bucketSeconds * 1000
         let cutoff = Self.millis(before) / bucketMs * bucketMs
-        let markerKey = "tracked_thinned_through_ms"
 
         var start: Int64
         if let marker = try maintenanceValue(markerKey) {
             start = marker
         } else {
-            let oldest = try scalarInt("SELECT min(timestamp_ms) FROM tracked_samples")
+            let oldest = try scalarInt("SELECT min(timestamp_ms) FROM \(table)")
             guard let oldest else { return false }
             start = oldest / bucketMs * bucketMs
         }
@@ -767,10 +795,10 @@ public final class SQLiteStore: @unchecked Sendable {
         let end = min(cutoff, start + maxChunkSeconds * 1000)
 
         let sql = """
-            DELETE FROM tracked_samples
+            DELETE FROM \(table)
             WHERE timestamp_ms >= ?1 AND timestamp_ms < ?2
               AND timestamp_ms NOT IN (
-                  SELECT min(timestamp_ms) FROM tracked_samples
+                  SELECT min(timestamp_ms) FROM \(table)
                   WHERE timestamp_ms >= ?1 AND timestamp_ms < ?2
                   GROUP BY timestamp_ms / ?3
               )
@@ -1124,28 +1152,32 @@ public final class SQLiteStore: @unchecked Sendable {
     /// How many ticks since `date` should have recorded per-process energy:
     /// every one except those plugged in at a full charge, where the sampler
     /// skips powermetrics on purpose.
-    public func energyEligibleTicks(since date: Date, to end: Date = .distantFuture) throws -> Int {
+    public func energyEligibleTicks(since date: Date) throws -> Int {
         lock.lock()
         defer { lock.unlock() }
         return Int(try scalarInt("""
             SELECT count(*) FROM battery_samples
-            WHERE timestamp_ms > \(Self.millis(date)) AND timestamp_ms <= \(Self.millis(end))
+            WHERE timestamp_ms > \(Self.millis(date))
               AND NOT (external_power = 1 AND is_charging = 0 AND percent >= 99.5)
             """) ?? 0)
     }
 
-    /// Share of `[from, to]`'s ticks that recorded per-process energy, out of
-    /// those that should have. `nil` when none should.
+    /// Share of `[from, to]` that has per-process energy, out of the part that
+    /// should. Counted in five-minute stretches, the resolution thinned history
+    /// keeps. `nil` when none should.
     public func energyCoverage(from: Date, to: Date) throws -> Double? {
-        let eligible = try energyEligibleTicks(since: from, to: to)
-        guard eligible > 0 else { return nil }
         lock.lock()
         defer { lock.unlock() }
-        let recorded = try scalarInt("""
-            SELECT count(DISTINCT timestamp_ms) FROM process_samples
-            WHERE timestamp_ms > \(Self.millis(from)) AND timestamp_ms <= \(Self.millis(to))
+        let range = "timestamp_ms > \(Self.millis(from)) AND timestamp_ms <= \(Self.millis(to))"
+        let eligible = try scalarInt("""
+            SELECT count(DISTINCT timestamp_ms / 300000) FROM battery_samples
+            WHERE \(range) AND NOT (external_power = 1 AND is_charging = 0 AND percent >= 99.5)
             """) ?? 0
-        return Double(recorded) / Double(eligible)
+        guard eligible > 0 else { return nil }
+        let recorded = try scalarInt(
+            "SELECT count(DISTINCT timestamp_ms / 300000) FROM process_samples WHERE \(range)"
+        ) ?? 0
+        return min(1, Double(recorded) / Double(eligible))
     }
 
     /// When a process sample was last written, or `nil` if none ever was. A
@@ -1158,15 +1190,31 @@ public final class SQLiteStore: @unchecked Sendable {
     }
 
     /// Process samples with `from.timestampMs <= t <= to.timestampMs`, ascending by time then pid.
-    public func processSamples(from: Date, to: Date) throws -> [ProcessSample] {
+    ///
+    /// Pass `bucketSeconds` for a window reaching past the last day. Older ticks
+    /// are thinned, so taking every row would let today outvote the week.
+    public func processSamples(
+        from: Date,
+        to: Date,
+        oneTickPer bucketSeconds: Int64? = nil
+    ) throws -> [ProcessSample] {
         lock.lock()
         defer { lock.unlock() }
 
+        let evenly = bucketSeconds.map {
+            """
+             AND timestamp_ms IN (
+                SELECT min(timestamp_ms) FROM process_samples
+                WHERE timestamp_ms >= ?1 AND timestamp_ms <= ?2
+                GROUP BY timestamp_ms / \($0 * 1000)
+            )
+            """
+        } ?? ""
         let ancestryColumns = hasProcessAncestryColumns ? ", ppid, resident_bytes" : ""
         let sql = """
             SELECT timestamp_ms, pid, name, bundle_path_hint, category, energy_impact, cpu_ms_per_s\(ancestryColumns)
             FROM process_samples
-            WHERE timestamp_ms >= ? AND timestamp_ms <= ?
+            WHERE timestamp_ms >= ?1 AND timestamp_ms <= ?2\(evenly)
             ORDER BY timestamp_ms ASC, pid ASC
             """
         let statement = try prepare(sql)

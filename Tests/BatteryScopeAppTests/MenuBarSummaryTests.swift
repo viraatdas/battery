@@ -31,7 +31,7 @@ final class MenuBarSummaryTests: XCTestCase {
         let sample = Fixtures.batterySample(percent: 44, wattsDrawn: -12.34)
         let summary = MenuBarSummary(sample: sample)
         XCTAssertEqual(summary.symbol, MenuBarSummary.batterySymbol(for: 44))
-        XCTAssertEqual(summary.text, "12.3W")
+        XCTAssertEqual(summary.text, "44% 12.3W")
         XCTAssertEqual(summary.accessibility, "On battery, drawing 12.3 W, 44%")
     }
 
@@ -46,7 +46,7 @@ final class MenuBarSummaryTests: XCTestCase {
     func testDischargingDrawIsAbsoluteValueRegardlessOfSign() {
         // The sampler always records discharge as negative watts.
         let sample = Fixtures.batterySample(percent: 50, wattsDrawn: -8)
-        XCTAssertEqual(MenuBarSummary(sample: sample).text, "8.0W")
+        XCTAssertEqual(MenuBarSummary(sample: sample).text, "50% 8.0W")
     }
 
     // MARK: - batterySymbol thresholds

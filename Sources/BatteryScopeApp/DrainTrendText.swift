@@ -9,9 +9,11 @@ enum TrendText {
         Fmt.hoursMinutes((drop.coversWholeWindow ? window : drop.seconds) / 3600)
     }
 
-    /// `−2.4%/30m` — the menu bar's whole budget.
+    /// `↓2.4%` over the usual half hour, `↓1.1%/8m` when unplugged for less.
+    /// Beside the charge, on a notched screen, every point is a neighbour's.
     static func menuBar(_ drop: DrainTrend.Drop, window: TimeInterval) -> String {
-        "\(Fmt.drop(drop.percent))/\(span(drop, window: window))"
+        let amount = "↓" + Fmt.drop(drop.percent).replacingOccurrences(of: "−", with: "")
+        return drop.coversWholeWindow ? amount : "\(amount)/\(span(drop, window: window))"
     }
 
     /// `in the last 30m`, or `in the 8m since unplugged`.

@@ -9,8 +9,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Added
 
 - **The menu bar shows what the last half hour cost.** On battery it reads
-  `−6.2%/30m` instead of instantaneous watts, or the span since you unplugged
-  when that is shorter. Measured on the raw mAh counter, because macOS's
+  `62% ↓6.2%` instead of instantaneous watts, with the span since you unplugged
+  (`↓1.1%/8m`) when that is shorter. Measured on the raw mAh counter, because macOS's
   integer percent wanders by two points on its own.
 - **Drain trend panel.** A least-squares slope over the last 30 minutes, rated
   Light / Moderate / Heavy / Very heavy, compared with your median rate over
@@ -27,6 +27,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   Quit, Force Quit, and Show in Finder. It acts on the app you launched, not the
   helper; re-checks the pid is still the same program first; and is never
   offered for processes you do not own.
+
+### Changed
+
+- **It can stand in for Apple's battery icon.** The menu bar always shows the
+  charge, taken from macOS the moment it changes, plugging in included. It used
+  to trail by up to 45 seconds and hide the charge while on battery.
+- **Quicker and lighter.** An open panel updates within seconds of a new sample
+  and rebuilds only then; a closed one wakes once a minute instead of four times.
+- **Stores far less.** Processes that used next to nothing are not written, and
+  per-process energy older than a day keeps one tick per five minutes. It was
+  heading for twelve million rows a month. An index nothing used is gone.
 
 ### Fixed
 

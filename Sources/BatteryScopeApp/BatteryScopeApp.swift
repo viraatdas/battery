@@ -4,8 +4,8 @@ import SwiftUI
 /// BatteryScope: a menu bar readout of where the battery actually went.
 ///
 /// The app is a pure reader. The sampler daemon owns the database; this process
-/// opens it read-only, redraws every fifteen seconds, and never writes, never
-/// escalates privileges, and never blocks the sampler.
+/// opens it read-only, and never writes, never escalates privileges, and never
+/// blocks the sampler. Charge and power source come from macOS as they change.
 @main
 struct BatteryScopeApp: App {
     @StateObject private var model = AppModel()
@@ -19,7 +19,7 @@ struct BatteryScopeApp: App {
             PopoverView(model: model)
         } label: {
             MenuBarLabelView(summary: MenuBarSummary(
-                sample: model.glance.latest,
+                sample: model.menuBarSample,
                 trend: model.glance.trend
             ))
         }

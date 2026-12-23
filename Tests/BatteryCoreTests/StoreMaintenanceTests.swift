@@ -42,6 +42,27 @@ final class StoreMaintenanceTests: XCTestCase {
         XCTAssertEqual(kept.count, 500)
     }
 
+    func testThinnedHistoryAndTodayCountEqually() throws {
+        let store = try SQLiteStore(path: path, mode: .readWrite)
+        let now = Date(timeIntervalSince1970: 1_700_000_100)
+        // "Old" ran all of the first day, "New" all of the second.
+        for tick in 0..<5760 {
+            let at = now.addingTimeInterval(-2 * 86_400 + Double(tick) * 30)
+            try store.insert(processSamples: [ProcessSample(
+                timestampMs: Int64(at.timeIntervalSince1970 * 1000), pid: 5,
+                name: tick < 2880 ? "Old" : "New", energyImpact: 10, cpuMsPerS: 1, category: .other
+            )])
+        }
+        while try store.thinProcessSamples(before: now.addingTimeInterval(-86_400)) {}
+
+        let from = now.addingTimeInterval(-2 * 86_400)
+        XCTAssertLessThan(try store.processSamples(from: from, to: now).count, 3200, "the first day is thinned")
+        let totals = try store.processTotals(from: from, to: now)
+        let old = totals.first { $0.name == "Old" }?.energyImpact ?? 0
+        let new = totals.first { $0.name == "New" }?.energyImpact ?? 0
+        XCTAssertEqual(old / new, 1, accuracy: 0.02)
+    }
+
     func testHelpersAndShortLivedProcessesAreNamedForPeople() throws {
         let store = try SQLiteStore(path: path, mode: .readWrite)
         func row(_ pid: Int32, _ name: String, _ category: ProcessCategory, ppid: Int32?) -> ProcessSample {
@@ -88,7 +109,7 @@ final class StoreMaintenanceTests: XCTestCase {
         XCTAssertEqual(try store.newestProcessSampleDate(), start)
         XCTAssertEqual(
             try store.energyCoverage(from: start.addingTimeInterval(-1), to: start.addingTimeInterval(600)) ?? 0,
-            1.0 / 3, accuracy: 0.001
+            1, accuracy: 0.001, "both eligible ticks share a five-minute stretch with energy"
         )
         XCTAssertNil(try store.energyCoverage(from: start.addingTimeInterval(900), to: start.addingTimeInterval(999)))
     }

@@ -42,11 +42,14 @@ struct MenuBarSummary: Equatable {
         // Discharging: how much the last half hour cost is the number worth a
         // permanent slot. Instantaneous watts swing with every tab switch; a
         // thirty-minute drop is what you can hold up against the day.
+        //
+        // The charge comes first: this stands in for Apple's battery icon, and
+        // the one thing that has to say is how much is left.
         if let trend, trend.isOnBattery, let drop = trend.drop {
             let level = Fmt.percent(sample.percent)
             self.init(
                 symbol: MenuBarSummary.batterySymbol(for: sample.percent),
-                text: TrendText.menuBar(drop, window: trend.recentSeconds),
+                text: "\(level) \(TrendText.menuBar(drop, window: trend.recentSeconds))",
                 accessibility: "On battery, \(level), down \(Fmt.drop(drop.percent).replacingOccurrences(of: "−", with: "")) "
                     + TrendText.caption(drop, window: trend.recentSeconds)
             )
@@ -58,7 +61,7 @@ struct MenuBarSummary: Equatable {
         if draw > 0.05 {
             self.init(
                 symbol: MenuBarSummary.batterySymbol(for: sample.percent),
-                text: Fmt.wattsCompact(draw),
+                text: "\(Fmt.percent(sample.percent)) \(Fmt.wattsCompact(draw))",
                 accessibility: "On battery, drawing \(Fmt.watts(draw)), \(Fmt.percent(sample.percent))"
             )
         } else {
@@ -93,9 +96,9 @@ struct StatusSummary {
     var hoursRemaining: Double?
     var sampleAge: TimeInterval?
 
-    init(snapshot: Snapshot) {
+    init(snapshot: Snapshot, live: LivePower? = nil) {
         let health = snapshot.report.health
-        let sample = snapshot.latest
+        let sample = live?.applied(to: snapshot.latest) ?? snapshot.latest
         percent = sample?.percent ?? health?.percent ?? 0
         isCharging = sample?.isCharging ?? health?.isCharging ?? false
         externalPower = sample?.externalPower ?? health?.externalPower ?? false

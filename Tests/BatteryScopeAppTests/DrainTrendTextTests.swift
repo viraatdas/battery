@@ -39,14 +39,14 @@ final class DrainTrendTextTests: XCTestCase {
     func testMenuBarShowsThirtyMinuteDrop() throws {
         let trend = try XCTUnwrap(trend())
         let summary = MenuBarSummary(sample: Fixtures.batterySample(percent: 74), trend: trend)
-        XCTAssertEqual(summary.text, "−6.0%/30m")
+        XCTAssertEqual(summary.text, "74% ↓6.0%")
         XCTAssertEqual(summary.accessibility, "On battery, 74%, down 6.0% in the last 30m")
     }
 
     func testMenuBarShowsSpanSinceUnplugging() throws {
         let trend = try XCTUnwrap(trend(unpluggedAt: 480))
         let summary = MenuBarSummary(sample: Fixtures.batterySample(), trend: trend)
-        XCTAssertEqual(summary.text, "−1.6%/8m")
+        XCTAssertEqual(summary.text, "50% ↓1.6%/8m")
     }
 
     func testMenuBarIgnoresTrendWhileCharging() throws {
@@ -59,7 +59,7 @@ final class DrainTrendTextTests: XCTestCase {
         let trend = try XCTUnwrap(trend(unpluggedAt: 30))
         XCTAssertNil(trend.drop)
         let summary = MenuBarSummary(sample: Fixtures.batterySample(wattsDrawn: -12.34), trend: trend)
-        XCTAssertEqual(summary.text, "12.3W")
+        XCTAssertEqual(summary.text, "50% 12.3W")
     }
 
     // MARK: - Verdict

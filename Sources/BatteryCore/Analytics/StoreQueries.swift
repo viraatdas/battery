@@ -52,8 +52,11 @@ extension SQLiteStore {
 
     /// Per-process totals for `[from, to]`, collapsed by `(name, category)` and
     /// ordered by descending energy impact.
+    ///
+    /// Past a day, one tick per five minutes throughout; see `processSamples`.
     public func processTotals(from: Date, to: Date) throws -> [ProcessTotals] {
-        try processTotals(of: processSamples(from: from, to: to))
+        let spansThinned = to.timeIntervalSince(from) > 86_400
+        return try processTotals(of: processSamples(from: from, to: to, oneTickPer: spansThinned ? 300 : nil))
     }
 
     /// Both rollups the report needs, from one fetch.

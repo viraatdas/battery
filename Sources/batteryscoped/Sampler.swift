@@ -118,7 +118,10 @@ public final class Sampler {
     private func thinIfBehind(now: Date) {
         guard thinningBacklog else { return }
         do {
-            thinningBacklog = try store.thinTrackedSamples(before: now.addingTimeInterval(-86_400))
+            let dayAgo = now.addingTimeInterval(-86_400)
+            let moreTracked = try store.thinTrackedSamples(before: dayAgo)
+            let moreProcesses = try store.thinProcessSamples(before: dayAgo)
+            thinningBacklog = moreTracked || moreProcesses
             // Deleting rows leaves the file its old size. Once caught up, hand
             // the space back — a no-op unless most of a large file is empty.
             if !thinningBacklog, try store.compactIfWorthwhile() {
@@ -207,6 +210,22 @@ public final class Sampler {
         return battery.externalPower && !battery.isCharging && battery.percent >= 99.5
     }
 
+    /// Drops processes that used next to nothing, which is over half of them
+    /// and well under one percent of the energy. Anything that launched a
+    /// process being kept stays too: ancestry is what names the app or tab.
+    static func worthStoring(_ samples: [ProcessSample]) -> [ProcessSample] {
+        var byPid: [Int32: ProcessSample] = [:]
+        for sample in samples where sample.pid > 0 { byPid[sample.pid] = sample }
+        func isBusy(_ sample: ProcessSample) -> Bool { sample.energyImpact >= 0.1 || sample.cpuMsPerS >= 1 }
+
+        var ancestors: Set<Int32> = []
+        for sample in samples where isBusy(sample) {
+            var next = sample.ppid
+            while let pid = next, pid > 0, ancestors.insert(pid).inserted { next = byPid[pid]?.ppid }
+        }
+        return samples.filter { isBusy($0) || ancestors.contains($0.pid) }
+    }
+
     private func sampleProcesses(
         timestampMs: Int64,
         battery: BatterySample?,
@@ -236,7 +255,7 @@ public final class Sampler {
                 // Ancestry and resident memory come from the kernel, not from
                 // powermetrics, so the tick's process-table read is folded in
                 // here rather than repeated.
-                let samples = ProcessTableReader.enrich(parsed, with: processTable)
+                let samples = Sampler.worthStoring(ProcessTableReader.enrich(parsed, with: processTable))
                 try store.insert(processSamples: samples)
                 processLog.debug("wrote \(samples.count) process samples")
                 recovered("powermetrics")

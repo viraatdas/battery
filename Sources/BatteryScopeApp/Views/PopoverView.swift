@@ -27,6 +27,7 @@ struct PopoverView: View {
             ScrollView(.vertical) {
                 PopoverContent(
                     snapshot: snapshot,
+                    live: model.live,
                     choice: $model.choice,
                     selectedSlice: $model.selectedSlice,
                     breakdown: model.breakdown,
@@ -84,6 +85,7 @@ struct PopoverView: View {
 /// scroll view around it.
 struct PopoverContent: View {
     var snapshot: Snapshot
+    var live: LivePower? = nil
     @Binding var choice: WindowChoice
     var selectedSlice: Binding<Date?> = .constant(nil)
     var breakdown: ActivityBreakdown?
@@ -93,7 +95,7 @@ struct PopoverContent: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Metrics.sectionSpacing) {
-            StatusHeaderView(status: StatusSummary(snapshot: snapshot))
+            StatusHeaderView(status: StatusSummary(snapshot: snapshot, live: live))
 
             if let stoppedAt = snapshot.energyStoppedAt {
                 EnergyOutageView(stoppedAt: stoppedAt, now: snapshot.generatedAt)
